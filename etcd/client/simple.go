@@ -31,6 +31,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"sync"
 	"time"
@@ -41,6 +42,7 @@ import (
 
 	etcd "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/client/v3/namespace"
+	"google.golang.org/grpc"
 )
 
 // method represents the method we used to build the simple client.
@@ -178,6 +180,9 @@ type Simple struct {
 	Debug bool
 	Logf  func(format string, v ...interface{})
 
+	// TLS configures clients constructed from seeds. Set it before Init.
+	TLS *tls.Config
+
 	method method
 	wg     *sync.WaitGroup
 
@@ -209,9 +214,14 @@ func (obj *Simple) logf(format string, v ...interface{}) {
 func (obj *Simple) config() etcd.Config {
 	cfg := etcd.Config{
 		Endpoints: obj.seeds,
+		TLS:       obj.TLS,
 		// RetryDialer chooses the next endpoint to use
 		// it comes with a default dialer if unspecified
 		DialTimeout: 5 * time.Second,
+	}
+	if obj.TLS != nil {
+		// Report TLS handshake errors while constructing the client.
+		cfg.DialOptions = []grpc.DialOption{grpc.WithReturnConnectionError()}
 	}
 	return cfg
 }
@@ -220,6 +230,11 @@ func (obj *Simple) config() etcd.Config {
 func (obj *Simple) connect() error {
 	if obj.client != nil { // memoize
 		return nil
+	}
+	if obj.TLS != nil {
+		if err := ValidateTLSEndpoints(obj.seeds); err != nil {
+			return errwrap.Wrapf(err, "etcd TLS configuration")
+		}
 	}
 
 	var err error

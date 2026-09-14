@@ -434,6 +434,43 @@ collision with this globally defined semaphore. The size value must be greater
 than zero at this time. The traditional non-parallel execution found in config
 management tools such as `puppet` can be obtained with `--sema 1`.
 
+#### etcd client authentication
+
+Use these options with `mgmt run` or `mgmt deploy` to authenticate to an
+existing etcd server with a client certificate:
+
+```shell
+mgmt run --seeds=https://etcd.example.net:2379 \
+	--etcd-key=/etc/mgmt/client.key --etcd-cert=/etc/mgmt/client.crt \
+	--etcd-ca=/etc/mgmt/ca.pem lang main.mcl
+```
+
+* `--etcd-key <path>`: an unencrypted RSA, ECDSA, or Ed25519 private key in
+OpenSSH or standard PEM format (PKCS#1, SEC1, or PKCS#8, as appropriate for the
+key type). Encrypted keys are rejected without prompting.
+* `--etcd-cert <path>`: a PEM client certificate matching the private key,
+followed by any intermediate certificates.
+* `--etcd-ca <path>`: a PEM CA bundle for verifying the etcd server. Omit this
+option to use the system CA roots. It can also be used without a client
+certificate to configure server verification alone.
+
+Supply `--etcd-key` and `--etcd-cert` together. These TLS options require
+`https://` seeds. The server certificate must match the seed's hostname or IP
+address. The configured identity is used for both deployment and World access;
+the etcd server determines its permissions.
+
+These options also work with `--ssh-url`. TLS verifies the etcd server inside
+the SSH tunnel, using the hostname or IP address from `--seeds`. The SSH server
+resolves that address. Configure SSH host trust separately using `known_hosts`
+or `--ssh-hostkey`, and select the SSH private key with `--ssh-id`.
+`--ssh-id` and `--etcd-key` select keys independently. To reuse a compatible
+private key, explicitly pass the same path to both options and supply its
+matching X.509 certificate with `--etcd-cert`.
+
+Restart mgmt after replacing a key, certificate, or CA file to load the new
+contents. `mgmt setup svc` accepts the same options and includes their paths in
+the generated service command.
+
 #### `--ssh-priv-id-rsa`
 
 Specify the path for finding SSH keys. This defaults to `~/.ssh/id_rsa`. To

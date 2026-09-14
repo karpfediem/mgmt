@@ -120,6 +120,16 @@ func (obj *Svc) Run(ctx context.Context) error {
 			argv = append(argv, fmt.Sprintf("--ssh-id=%s", s))
 		}
 
+		if s := obj.SetupSvcArgs.EtcdKey; s != "" {
+			argv = append(argv, fmt.Sprintf("--etcd-key=%s", s))
+		}
+		if s := obj.SetupSvcArgs.EtcdCert; s != "" {
+			argv = append(argv, fmt.Sprintf("--etcd-cert=%s", s))
+		}
+		if s := obj.SetupSvcArgs.EtcdCA; s != "" {
+			argv = append(argv, fmt.Sprintf("--etcd-ca=%s", s))
+		}
+
 		for _, seed := range obj.SetupSvcArgs.Seeds {
 			// TODO: validate each seed?
 			s := fmt.Sprintf("--seeds=%s", seed)
@@ -130,8 +140,14 @@ func (obj *Svc) Run(ctx context.Context) error {
 		argv = append(argv, "--no-autogroup") // XXX: not yet fast...
 		argv = append(argv, "--no-pgp")       // XXX: not yet used...
 
-		argv = append(argv, "empty $OPTS")
-		execStart := strings.Join(argv, " ")
+		argv = append(argv, "empty")
+		// Preserve literal arguments, including spaces and systemd's own
+		// specifier and environment-variable syntax in credential paths.
+		escape := strings.NewReplacer("%", "%%", "$", "$$")
+		for i, arg := range argv {
+			argv[i] = fmt.Sprintf("%q", escape.Replace(arg))
+		}
+		execStart := strings.Join(argv, " ") + " $OPTS"
 
 		unit := &util.UnitData{
 			Description:   "Mgmt configuration management service",

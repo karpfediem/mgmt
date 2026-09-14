@@ -38,6 +38,7 @@ import (
 	cliUtil "github.com/purpleidea/mgmt/cli/util"
 	"github.com/purpleidea/mgmt/engine"
 	"github.com/purpleidea/mgmt/etcd"
+	etcdClient "github.com/purpleidea/mgmt/etcd/client"
 	etcdfs "github.com/purpleidea/mgmt/etcd/fs"
 	etcdSSH "github.com/purpleidea/mgmt/etcd/ssh"
 	"github.com/purpleidea/mgmt/gapi"
@@ -71,6 +72,11 @@ type DeployArgs struct {
 	// SSHID is the private key path for SSH client auth with --ssh-url. If empty,
 	// mgmt scans the default SSH directory for id_* private keys.
 	SSHID string `arg:"--ssh-id" help:"private key for SSH client auth"`
+
+	// EtcdKey and EtcdCert select an etcd identity independently of SSHID.
+	EtcdKey  string `arg:"--etcd-key" help:"private key for etcd TLS client auth"`
+	EtcdCert string `arg:"--etcd-cert" help:"PEM client certificate chain for etcd TLS client auth"`
+	EtcdCA   string `arg:"--etcd-ca" help:"PEM CA bundle for etcd TLS server verification"`
 
 	Seeds []string `arg:"--seeds,separate,env:MGMT_SEEDS" help:"default etcd client endpoints"`
 	Noop  bool     `arg:"--noop" help:"globally force all resources into no-op mode"`
@@ -135,6 +141,11 @@ func (obj *DeployArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error
 		return false, nil // did not activate
 	}
 	gapiObj := fn()
+
+	etcdTLS, err := etcdClient.NewTLSConfig(obj.Seeds, obj.EtcdKey, obj.EtcdCert, obj.EtcdCA)
+	if err != nil {
+		return false, err
+	}
 
 	program, version := data.Program, data.Version
 	Logf := func(format string, v ...interface{}) {
@@ -207,6 +218,7 @@ func (obj *DeployArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error
 	var world engine.World
 	world = &etcd.World{ // XXX: What should some of these fields be?
 		Seeds:          obj.Seeds,
+		TLS:            etcdTLS,
 		NS:             lib.NS,
 		MetadataPrefix: lib.MetadataPrefix,
 		StoragePrefix:  lib.StoragePrefix,
@@ -224,6 +236,7 @@ func (obj *DeployArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error
 			HostKey:        obj.SSHHostKey,
 			SSHID:          obj.SSHID,
 			Seeds:          obj.Seeds,
+			TLS:            etcdTLS,
 			NS:             lib.NS,
 			MetadataPrefix: lib.MetadataPrefix,
 			StoragePrefix:  lib.StoragePrefix,

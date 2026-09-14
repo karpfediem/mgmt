@@ -31,6 +31,7 @@ package etcd
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/url"
 	"strings"
@@ -64,6 +65,9 @@ type World struct {
 	// Seeds are the list of etcd endpoints to connect to.
 	Seeds []string
 
+	// TLS configures the external etcd connection when Client is not supplied.
+	TLS *tls.Config
+
 	// NS is the etcd namespace to use.
 	NS string
 
@@ -92,6 +96,7 @@ func (obj *World) Connect(ctx context.Context, init *engine.WorldInit) error {
 			obj.Seeds, // endpoints
 			obj.NS,
 		)
+		c.TLS = obj.TLS
 		if err := c.Init(); err != nil {
 			return errwrap.Wrapf(err, "client Init failed")
 		}

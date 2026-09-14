@@ -32,6 +32,7 @@ package ssh
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -101,6 +102,10 @@ type World struct {
 
 	// Seeds are the list of etcd endpoints to connect to.
 	Seeds []string
+
+	// TLS authenticates etcd independently of SSH and verifies each seed's
+	// server identity inside the tunnel.
+	TLS *tls.Config
 
 	// NS is the etcd namespace to use.
 	NS string
@@ -339,6 +344,11 @@ func (obj *World) Connect(ctx context.Context, init *engine.WorldInit) error {
 	obj.cleanups = []func() error{}
 	obj.sshMutex = &sync.Mutex{}
 	obj.sshCleanups = nil
+	if obj.TLS != nil {
+		if err := client.ValidateTLSEndpoints(obj.Seeds); err != nil {
+			return errwrap.Wrapf(err, "etcd TLS configuration")
+		}
+	}
 
 	if len(obj.Seeds) == 0 {
 		return fmt.Errorf("at least one seed is required")
@@ -429,7 +439,7 @@ func (obj *World) Connect(ctx context.Context, init *engine.WorldInit) error {
 
 		signer, err := obj.keySigner(p)
 		if err != nil {
-			return err
+			return errwrap.Wrapf(err, "SSH authentication configuration")
 		}
 		typ := signer.PublicKey().Type()
 		keyTypes = append(keyTypes, typ)
@@ -499,7 +509,7 @@ func (obj *World) Connect(ctx context.Context, init *engine.WorldInit) error {
 			obj.init.Logf("ssh: %s@%s", user, sshAddr)
 			sshClient, err := dialSSHWithContext(ctx, "tcp", sshAddr, sshConfig)
 			if err != nil {
-				reterr = err
+				reterr = errwrap.Wrapf(err, "SSH connection")
 				obj.init.Logf("ssh dial error: %v", err)
 				continue
 			}
@@ -549,13 +559,21 @@ func (obj *World) Connect(ctx context.Context, init *engine.WorldInit) error {
 		Backoff: backoff.DefaultConfig,
 		//MinConnectTimeout: ???
 	}
-	etcdClient, err := clientv3.New(clientv3.Config{
+	cfg := clientv3.Config{
 		Endpoints: obj.Seeds,
+		TLS:       obj.TLS,
 		DialOptions: []grpc.DialOption{
 			grpc.WithConnectParams(grpcConnectParams),
 			grpc.WithContextDialer(grpcWithContextDialerFunc),
 		},
-	})
+	}
+	if obj.TLS != nil {
+		// Wait for connection setup so SSH and TLS handshake errors are
+		// returned to the caller, instead of only being logged by gRPC.
+		cfg.DialTimeout = 5 * time.Second
+		cfg.DialOptions = append(cfg.DialOptions, grpc.WithReturnConnectionError())
+	}
+	etcdClient, err := clientv3.New(cfg)
 	if err != nil {
 		return errwrap.Append(obj.cleanup(), err)
 	}

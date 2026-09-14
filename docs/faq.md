@@ -98,8 +98,9 @@ a number of issues if you need help getting started.
 
 Some of the current limitations include:
 
-* Auth hasn't been implemented yet, so you should only use it in trusted
-environments (not on publicly accessible networks) for now.
+* External etcd connections support [X.509 client authentication](documentation.md#etcd-client-authentication).
+Credentials and etcd permissions must be provisioned separately. Unconfigured
+connections and the embedded cluster still require a trusted environment.
 * The number of built-in core functions is still small. You may encounter
 scenarios where you're missing a function. The good news is that it's relatively
 easy to add this missing functionality yourself. In time, with your help, the

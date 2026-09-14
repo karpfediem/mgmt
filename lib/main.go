@@ -34,6 +34,7 @@ package lib
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/url"
 	"os"
@@ -171,6 +172,14 @@ type Config struct {
 	// mgmt scans the default SSH directory for id_* private keys.
 	SSHID string `arg:"--ssh-id" help:"private key for SSH client auth"`
 
+	// EtcdKey and EtcdCert select the external etcd client identity. They
+	// must be supplied together and are independent of SSHID.
+	EtcdKey  string `arg:"--etcd-key" help:"private key for etcd TLS client auth"`
+	EtcdCert string `arg:"--etcd-cert" help:"PEM client certificate chain for etcd TLS client auth"`
+
+	// EtcdCA selects server trust; empty uses the system CA roots.
+	EtcdCA string `arg:"--etcd-ca" help:"PEM CA bundle for etcd TLS server verification"`
+
 	// Seeds are the list of default etcd client endpoints. If empty, it
 	// will startup a new server.
 	Seeds []string `arg:"--seeds,separate,env:MGMT_SEEDS" help:"default etcd client endpoints"`
@@ -232,6 +241,7 @@ type Main struct {
 	serverURLs          etcdtypes.URLs // processed server urls value
 	advertiseClientURLs etcdtypes.URLs // processed advertise client urls value
 	advertiseServerURLs etcdtypes.URLs // processed advertise server urls value
+	etcdTLS             *tls.Config    // loaded once by Init, never published
 
 	pgpKeys *pgp.PGP // agent key pair
 
@@ -278,6 +288,10 @@ func (obj *Main) Init() error {
 	)
 	if err != nil && len(obj.Seeds) > 0 {
 		return errwrap.Wrapf(err, "the Seeds didn't parse correctly")
+	}
+	obj.etcdTLS, err = etcdClient.NewTLSConfig(etcdUtil.FromURLsToStringList(obj.seeds), obj.EtcdKey, obj.EtcdCert, obj.EtcdCA)
+	if err != nil {
+		return err
 	}
 	obj.clientURLs, err = etcdtypes.NewURLs(
 		util.FlattenListWithSplit(obj.ClientURLs, []string{",", ";", " "}),
@@ -697,13 +711,16 @@ func (obj *Main) Run(ctx context.Context) (reterr error) {
 	etcdCtx, etcdCancel := context.WithCancel(context.Background())
 	defer etcdCancel()
 
-	//var client etcdInterfaces.Client = etcdClient.NewClientFromSeedsNamespace(
-	client := etcdClient.NewClientFromSeedsNamespace(
-		etcdUtil.FromURLsToStringList(obj.seeds), // endpoints
-		NS,
-	)
-	if err := client.Init(); err != nil {
-		return errwrap.Wrapf(err, "client Init failed")
+	var client *etcdClient.Simple
+	if obj.SSHURL == "" {
+		client = etcdClient.NewClientFromSeedsNamespace(
+			etcdUtil.FromURLsToStringList(obj.seeds), // endpoints
+			NS,
+		)
+		client.TLS = obj.etcdTLS
+		if err := client.Init(); err != nil {
+			return errwrap.Wrapf(err, "client Init failed")
+		}
 	}
 	wg.Add(1)
 	go func() {
@@ -715,6 +732,9 @@ func (obj *Main) Run(ctx context.Context) (reterr error) {
 		}
 		select {
 		case <-etcdCtx.Done():
+		}
+		if client == nil {
+			return
 		}
 		err := errwrap.Wrapf(client.Close(), "client Close failed")
 		if err == nil {
@@ -763,7 +783,8 @@ func (obj *Main) Run(ctx context.Context) (reterr error) {
 			URL:            obj.SSHURL,
 			HostKey:        obj.SSHHostKey,
 			SSHID:          obj.SSHID,
-			Seeds:          obj.Seeds,
+			Seeds:          etcdUtil.FromURLsToStringList(obj.seeds),
+			TLS:            obj.etcdTLS,
 			NS:             NS,
 			MetadataPrefix: MetadataPrefix,
 			StoragePrefix:  StoragePrefix,
