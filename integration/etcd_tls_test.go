@@ -62,10 +62,8 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// The fixture provisions its CA, credentials, users and roles before mgmt
-// connects. Production mgmt only receives file paths. No sshd, root privileges
-// or external PKI tools are needed to run this test.
-func TestEtcdClientAuthentication(t *testing.T) {
+func etcdTestBinary(t *testing.T) string {
+	t.Helper()
 	binary := os.Getenv("MGMT_TEST_BINARY")
 	if binary == "" {
 		var err error
@@ -74,6 +72,14 @@ func TestEtcdClientAuthentication(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	return binary
+}
+
+// The fixture provisions its CA, credentials, users and roles before mgmt
+// connects. Production mgmt only receives file paths. No sshd, root privileges
+// or external PKI tools are needed to run this test.
+func TestEtcdClientAuthentication(t *testing.T) {
+	binary := etcdTestBinary(t)
 	fixture := newEtcdTLSFixture(t, true)
 	sshKey := fixture.credential(t, "ssh", nil, true)
 	sharedPublisher := fixture.credential(t, "publisher", nil, true)
@@ -213,6 +219,65 @@ func TestEtcdClientAuthentication(t *testing.T) {
 			})
 		}
 	})
+}
+
+// Exercise the real append-only deployment store with existing unkeyed
+// publications and concurrent clients. Settled retries must be read-only.
+func TestEtcdFixedDeploy(t *testing.T) {
+	binary := etcdTestBinary(t)
+	f := newEtcdTLSFixture(t, true)
+	command := func(t *testing.T, wantError string, flags ...string) {
+		t.Helper()
+		args := append([]string{"deploy", "--seeds=" + f.endpoint}, f.publisher.args(f.caFile)...)
+		args = append(args, flags...)
+		log, err := etcdCommand(t, binary, append(args, "empty")...)
+		if wantError == "" && err != nil {
+			t.Fatalf("deploy %v: %v\n%s", flags, err, log)
+		}
+		if wantError != "" && (err == nil || !strings.Contains(log, wantError)) {
+			t.Fatalf("deploy %v: want %q; got %v\n%s", flags, wantError, err, log)
+		}
+	}
+	for _, invalid := range [][]string{
+		{"--no-git", "--deploy-id=1"}, {"--no-git", "--deploy-hash=one"},
+		{"--no-git", "--deploy-id=0", "--deploy-hash=one"},
+		{"--deploy-id=1", "--deploy-hash=one"},
+		{"--no-git", "--force", "--deploy-id=1", "--deploy-hash=one"},
+	} {
+		command(t, "fixed deployment requires", invalid...)
+	}
+	command(t, "", "--no-git")
+	command(t, "already occupied", "--no-git", "--deploy-id=1", "--deploy-hash=first")
+	command(t, "must be created sequentially", "--no-git", "--deploy-id=3", "--deploy-hash=third")
+	second := []string{"--no-git", "--deploy-id=2", "--deploy-hash=second"}
+	t.Run("concurrent", func(t *testing.T) {
+		for i := 0; i < 2; i++ {
+			t.Run(strconv.Itoa(i), func(t *testing.T) {
+				t.Parallel()
+				command(t, "", second...)
+			})
+		}
+	})
+	command(t, "", "--no-git", "--deploy-id=3", "--deploy-hash=third")
+	history := func() int64 {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resp, err := f.admin.Get(ctx, "/_mgmt/deploy/", clientv3.WithPrefix())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Kvs) != 5 { // three payloads and two caller-supplied hashes
+			t.Fatalf("unexpected deployment history: %v", resp.Kvs)
+		}
+		return resp.Header.Revision
+	}
+	before := history()
+	command(t, "", second...) // A delayed retry after id 3 is already active.
+	command(t, "already occupied", "--no-git", "--deploy-id=2", "--deploy-hash=different")
+	if got := history(); got != before {
+		t.Fatalf("retry changed etcd revision from %d to %d", before, got)
+	}
 }
 
 // Publish real graph files, follow deployment and runtime World changes, then
