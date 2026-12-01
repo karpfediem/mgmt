@@ -174,6 +174,11 @@ func (obj *World) GetDeploy(ctx context.Context, id uint64) (string, error) {
 	return obj.simpleDeploy.GetDeploy(ctx, id)
 }
 
+// GetDeployHash returns the hash and whether a deployment occupies id.
+func (obj *World) GetDeployHash(ctx context.Context, id uint64) (string, bool, error) {
+	return obj.simpleDeploy.GetDeployHash(ctx, id)
+}
+
 // GetMaxDeployID returns the maximum deploy id.
 func (obj *World) GetMaxDeployID(ctx context.Context) (uint64, error) {
 	return obj.simpleDeploy.GetMaxDeployID(ctx)

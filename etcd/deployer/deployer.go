@@ -161,6 +161,22 @@ func (obj *SimpleDeploy) GetDeploy(ctx context.Context, id uint64) (string, erro
 	return str, nil
 }
 
+// GetDeployHash returns the hash and whether a deployment occupies id. A
+// deployment made without a hash still occupies its slot.
+func (obj *SimpleDeploy) GetDeployHash(ctx context.Context, id uint64) (string, bool, error) {
+	prefix := fmt.Sprintf("%s/%s/%d/", obj.ns, deployPath, id)
+	record, err := obj.Client.Get(ctx, prefix, etcd.WithPrefix())
+	if err != nil {
+		return "", false, err
+	}
+	hash, hasHash := record[prefix+hashPath]
+	_, exists := record[prefix+payloadPath]
+	if hasHash && !exists {
+		return "", false, fmt.Errorf("deploy id %d has a hash without a payload", id)
+	}
+	return hash, exists, nil
+}
+
 // GetMaxDeployID returns the maximum deploy id. If none are found, this returns
 // zero. You must increment the returned value by one when you add a deploy. If
 // two or more clients race for this deploy id, then the loser is not committed,

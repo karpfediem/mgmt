@@ -84,6 +84,10 @@ type DeployArgs struct {
 	Sema  int      `arg:"--sema" default:"-1" help:"globally add a semaphore to all resources with this lock count"`
 	NoGit bool     `arg:"--no-git" help:"don't look at git commit id for safe deploys"`
 	Force bool     `arg:"--force" help:"force a new deploy, even if the safety chain would break"`
+	// Together these let an external publisher retry a fixed deployment.
+	// The publisher must bind the hash to all of its deployment inputs.
+	DeployID   *uint64 `arg:"--deploy-id" help:"publish to this exact positive ID with --no-git and --deploy-hash"`
+	DeployHash *string `arg:"--deploy-hash" help:"identify the immutable deployment inputs for --deploy-id"`
 
 	NoAutoEdges bool `arg:"--no-autoedges" help:"skip the autoedges stage"`
 	NoAutoGroup bool `arg:"--no-autogroup" help:"skip the autogroup stage"`
@@ -142,6 +146,12 @@ func (obj *DeployArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error
 		return false, nil // did not activate
 	}
 	gapiObj := fn()
+
+	if obj.DeployID != nil || obj.DeployHash != nil {
+		if !obj.NoGit || obj.Force || obj.DeployID == nil || *obj.DeployID == 0 || obj.DeployHash == nil || *obj.DeployHash == "" {
+			return false, fmt.Errorf("fixed deployment requires --no-git, a positive --deploy-id and a non-empty --deploy-hash, and cannot use --force")
+		}
+	}
 
 	etcdTLS, err := etcdClient.NewTLSConfigForServer(obj.Seeds, obj.EtcdKey, obj.EtcdCert, obj.EtcdCA, obj.EtcdServerName)
 	if err != nil {
@@ -216,7 +226,10 @@ func (obj *DeployArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error
 	uniqueid := uuid.New() // panic's if it can't generate one :P
 
 	var deployFs engine.Fs
-	var world engine.World
+	var world interface {
+		engine.World
+		GetDeployHash(context.Context, uint64) (string, bool, error)
+	}
 	world = &etcd.World{ // XXX: What should some of these fields be?
 		Seeds:          obj.Seeds,
 		TLS:            etcdTLS,
@@ -268,14 +281,42 @@ func (obj *DeployArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error
 		}
 	}()
 
-	// get max id (from all the previous deploys)
-	max, err := world.GetMaxDeployID(ctx)
-	if err != nil {
-		return false, errwrap.Wrapf(err, "error getting max deploy id")
+	var id uint64
+	// Compare the exact slot even when a later deploy is active. The hash
+	// and payload are written atomically by AddDeploy.
+	checkSlot := func() (bool, error) {
+		existing, occupied, err := world.GetDeployHash(ctx, id)
+		if err != nil {
+			return false, err
+		}
+		if occupied && existing != hash {
+			return false, fmt.Errorf("deploy id %d is already occupied by another deployment", id)
+		}
+		return occupied, nil
 	}
-	// find the latest id
-	var id = max + 1 // next id
-	Logf("previous max deploy id: %d", max)
+	if obj.DeployID != nil {
+		id, hash = *obj.DeployID, *obj.DeployHash
+		if committed, err := checkSlot(); err != nil {
+			return false, err
+		} else if committed {
+			Logf("already published, id: %d", id)
+			return true, nil
+		}
+		if id > 1 {
+			if _, previous, err := world.GetDeployHash(ctx, id-1); err != nil {
+				return false, err
+			} else if !previous {
+				return false, fmt.Errorf("previous deploy id %d does not exist; deploy ids must be created sequentially", id-1)
+			}
+		}
+	} else {
+		max, err := world.GetMaxDeployID(ctx)
+		if err != nil {
+			return false, errwrap.Wrapf(err, "error getting max deploy id")
+		}
+		id = max + 1
+		Logf("previous max deploy id: %d", max)
+	}
 
 	// TODO: using a uuid is meant as a temporary measure, i hate them
 	metadata := lib.MetadataPrefix + fmt.Sprintf("/deploy/%d-%s", id, uniqueid)
@@ -340,6 +381,14 @@ func (obj *DeployArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error
 	Logf("pushing...")
 	// this nominally checks the previous git hash matches our expectation
 	if err := world.AddDeploy(ctx, id, hash, pHash, &str); err != nil {
+		if obj.DeployID != nil {
+			// A concurrent publisher may have won, or etcd may have
+			// committed our transaction before its response was lost.
+			if committed, checkErr := checkSlot(); checkErr == nil && committed {
+				Logf("already published, id: %d", id)
+				return true, nil
+			}
+		}
 		return false, errwrap.Wrapf(err, "could not create deploy id `%d`", id)
 	}
 	Logf("success, id: %d", id)
