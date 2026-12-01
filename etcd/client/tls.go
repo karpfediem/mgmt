@@ -59,12 +59,20 @@ import (
 // Files are read once. Replacing them takes effect when this configuration is
 // reconstructed; there is no live credential or trust reload.
 func NewTLSConfig(endpoints []string, keyFile, certFile, caFile string) (config *tls.Config, err error) {
+	return NewTLSConfigForServer(endpoints, keyFile, certFile, caFile, "")
+}
+
+// NewTLSConfigForServer works like NewTLSConfig but verifies the supplied
+// certificate name across all endpoints. This permits an SSH forwarding
+// address to differ from the DNS name on the etcd server certificate.
+// Supplying a name alone enables HTTPS verification using system trust.
+func NewTLSConfigForServer(endpoints []string, keyFile, certFile, caFile, serverName string) (config *tls.Config, err error) {
 	defer func() {
 		if err != nil {
 			err = fmt.Errorf("etcd TLS configuration: %w", err)
 		}
 	}()
-	if keyFile == "" && certFile == "" && caFile == "" {
+	if keyFile == "" && certFile == "" && caFile == "" && serverName == "" {
 		return nil, nil
 	}
 	if (keyFile == "") != (certFile == "") {
@@ -74,7 +82,7 @@ func NewTLSConfig(endpoints []string, keyFile, certFile, caFile string) (config 
 		return nil, err
 	}
 
-	config = &tls.Config{MinVersion: tls.VersionTLS12}
+	config = &tls.Config{MinVersion: tls.VersionTLS12, ServerName: serverName}
 	if caFile != "" {
 		certs, err := loadCertificates(caFile)
 		if err != nil {

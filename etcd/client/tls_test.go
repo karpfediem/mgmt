@@ -242,6 +242,13 @@ func TestNewTLSConfigDefaultsAndSnapshot(t *testing.T) {
 			t.Fatalf("absent options must preserve existing behavior: %v", err)
 		}
 	}
+	configuredName, err := NewTLSConfigForServer([]string{"https://127.0.0.2:2379"}, "", "", "", "tenant.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configuredName == nil || configuredName.ServerName != "tenant.example.test" || configuredName.RootCAs != nil || configuredName.InsecureSkipVerify {
+		t.Fatal("a server name alone must enable normal TLS verification using system trust")
+	}
 	key := testKey(t)
 	keyFile := testFile(t, "client.key", testPKCS8(t, key))
 	certPEM := testCertificate(t, key)

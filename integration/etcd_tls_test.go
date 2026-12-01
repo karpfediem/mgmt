@@ -100,6 +100,16 @@ func TestEtcdClientAuthentication(t *testing.T) {
 			testEtcdDeployment(t, binary, fixture, publisher, follower)
 		})
 	}
+	t.Run("ssh-forwarded-server-name", func(t *testing.T) {
+		// The forwarded IP is a route to etcd. Only the configured DNS name
+		// (and the direct listener IP) is present on the server certificate.
+		seed := strings.Replace(fixture.endpoint, "127.0.0.1", "127.0.0.2", 1)
+		route := []string{"--seeds=" + seed, "--etcd-server-name=tenant.example.test",
+			"--ssh-url=" + sshURL, "--ssh-hostkey=" + sshHostKey, "--ssh-id=" + sshKey.key}
+		testEtcdDeployment(t, binary, fixture,
+			append(route, fixture.publisher.args(fixture.caFile)...),
+			append(route, fixture.follower.args(fixture.caFile)...))
+	})
 	t.Run("authorization", func(t *testing.T) {
 		for _, identity := range []etcdCredential{fixture.publisher, fixture.follower} {
 			client := fixture.client(t, identity)
@@ -148,6 +158,8 @@ func TestEtcdClientAuthentication(t *testing.T) {
 				{"untrusted-server", fixture.endpoint, fixture.publisher.args(other.caFile), "certificate"},
 				{"untrusted-client", fixture.endpoint, untrustedClient.args(fixture.caFile), "certificate"},
 				{"wrong-server-identity", wrongHost, fixture.publisher.args(fixture.caFile), "certificate"},
+				{"wrong-configured-server-name", fixture.endpoint, append(fixture.publisher.args(fixture.caFile), "--etcd-server-name=other.example.test"), "certificate"},
+				{"plaintext-with-only-server-name", strings.Replace(fixture.endpoint, "https:", "http:", 1), []string{"--etcd-server-name=tenant.example.test"}, "TLS configuration"},
 				{"plaintext-endpoint", strings.Replace(fixture.endpoint, "https:", "http:", 1), fixture.publisher.args(fixture.caFile), "TLS configuration"},
 			} {
 				t.Run(route.name+"/"+failure.name, func(t *testing.T) {
@@ -392,6 +404,7 @@ func (obj *etcdTLSFixture) credential(t *testing.T, name string, private ed25519
 	if name == "server" {
 		leaf.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
 		leaf.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
+		leaf.DNSNames = []string{"tenant.example.test"}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, leaf, obj.ca, private.Public(), obj.caKey)
 	if err != nil {
@@ -694,7 +707,7 @@ func startEtcdSSH(t *testing.T, endpoint string, keys ...ed25519.PrivateKey) (st
 						OriginPort uint32
 					}
 					if channel.ChannelType() != "direct-tcpip" || ssh.Unmarshal(channel.ExtraData(), &dest) != nil ||
-						(dest.Host != "127.0.0.1" && dest.Host != "localhost") || strconv.Itoa(int(dest.Port)) != endpointURL.Port() {
+						(dest.Host != "127.0.0.1" && dest.Host != "127.0.0.2" && dest.Host != "localhost") || strconv.Itoa(int(dest.Port)) != endpointURL.Port() {
 						_ = channel.Reject(ssh.Prohibited, "destination is not permitted")
 						continue
 					}

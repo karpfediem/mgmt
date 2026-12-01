@@ -74,9 +74,10 @@ type DeployArgs struct {
 	SSHID string `arg:"--ssh-id" help:"private key for SSH client auth"`
 
 	// EtcdKey and EtcdCert select an etcd identity independently of SSHID.
-	EtcdKey  string `arg:"--etcd-key" help:"private key for etcd TLS client auth"`
-	EtcdCert string `arg:"--etcd-cert" help:"PEM client certificate chain for etcd TLS client auth"`
-	EtcdCA   string `arg:"--etcd-ca" help:"PEM CA bundle for etcd TLS server verification"`
+	EtcdKey        string `arg:"--etcd-key" help:"private key for etcd TLS client auth"`
+	EtcdCert       string `arg:"--etcd-cert" help:"PEM client certificate chain for etcd TLS client auth"`
+	EtcdCA         string `arg:"--etcd-ca" help:"PEM CA bundle for etcd TLS server verification"`
+	EtcdServerName string `arg:"--etcd-server-name" help:"verify this name in the etcd server certificate for all HTTPS seeds"`
 
 	Seeds []string `arg:"--seeds,separate,env:MGMT_SEEDS" help:"default etcd client endpoints"`
 	Noop  bool     `arg:"--noop" help:"globally force all resources into no-op mode"`
@@ -142,7 +143,7 @@ func (obj *DeployArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error
 	}
 	gapiObj := fn()
 
-	etcdTLS, err := etcdClient.NewTLSConfig(obj.Seeds, obj.EtcdKey, obj.EtcdCert, obj.EtcdCA)
+	etcdTLS, err := etcdClient.NewTLSConfigForServer(obj.Seeds, obj.EtcdKey, obj.EtcdCert, obj.EtcdCA, obj.EtcdServerName)
 	if err != nil {
 		return false, err
 	}

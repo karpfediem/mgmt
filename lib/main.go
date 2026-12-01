@@ -180,6 +180,9 @@ type Config struct {
 	// EtcdCA selects server trust; empty uses the system CA roots.
 	EtcdCA string `arg:"--etcd-ca" help:"PEM CA bundle for etcd TLS server verification"`
 
+	// EtcdServerName selects the certificate name when routing uses a different address.
+	EtcdServerName string `arg:"--etcd-server-name" help:"verify this name in the etcd server certificate for all HTTPS seeds"`
+
 	// Seeds are the list of default etcd client endpoints. If empty, it
 	// will startup a new server.
 	Seeds []string `arg:"--seeds,separate,env:MGMT_SEEDS" help:"default etcd client endpoints"`
@@ -289,7 +292,7 @@ func (obj *Main) Init() error {
 	if err != nil && len(obj.Seeds) > 0 {
 		return errwrap.Wrapf(err, "the Seeds didn't parse correctly")
 	}
-	obj.etcdTLS, err = etcdClient.NewTLSConfig(etcdUtil.FromURLsToStringList(obj.seeds), obj.EtcdKey, obj.EtcdCert, obj.EtcdCA)
+	obj.etcdTLS, err = etcdClient.NewTLSConfigForServer(etcdUtil.FromURLsToStringList(obj.seeds), obj.EtcdKey, obj.EtcdCert, obj.EtcdCA, obj.EtcdServerName)
 	if err != nil {
 		return err
 	}
