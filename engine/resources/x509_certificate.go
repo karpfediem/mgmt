@@ -75,7 +75,7 @@ type X509CertificateRes struct {
 	// when absent from the request. Each entry is a dotted decimal object identifier.
 	IssuerSubjectOIDs []string `lang:"issuer_subject_oids" yaml:"issuer_subject_oids"`
 	// RenewBefore is the number of seconds before expiry to request renewal. The
-	// window is limited to one quarter of the certificate's actual lifetime.
+	// window is limited to one quarter of the verified chain's validity period.
 	RenewBefore uint32 `lang:"renew_before" yaml:"renew_before"`
 }
 
@@ -117,11 +117,6 @@ func (obj *X509CertificateRes) Cleanup() error {
 	return nil
 }
 
-func (obj *X509CertificateRes) renewalTime(leaf *x509.Certificate) time.Time {
-	window := min(time.Duration(obj.RenewBefore)*time.Second, leaf.NotAfter.Sub(leaf.NotBefore)/4)
-	return leaf.NotAfter.Add(-window)
-}
-
 // Watch observes trust, request, and certificate changes, and emits an event at renewal time.
 func (obj *X509CertificateRes) Watch(ctx context.Context) error {
 	deadline := func() time.Time {
@@ -133,7 +128,12 @@ func (obj *X509CertificateRes) Watch(ctx context.Context) error {
 		if err != nil {
 			return time.Time{}
 		}
-		return obj.renewalTime(certs[0])
+		roots, err := x509CertificateRoots(obj.IssuerCA)
+		if err != nil {
+			return time.Time{}
+		}
+		at, _ := obj.renewalTime(certs, roots, time.Now()) // the initial event handles invalid chains
+		return at
 	}
 	return x509WatchUntil(ctx, obj.init, deadline, obj.Request, obj.TLSCA, obj.IssuerCA, obj.Name())
 }
@@ -297,23 +297,57 @@ func (obj *X509CertificateRes) verify(data []byte, csr *x509.CertificateRequest,
 		!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) {
 		return errors.New("expected a TLS client certificate without CA privileges")
 	}
-	intermediates := x509.NewCertPool()
-	for i := 1; i < len(certs); i++ {
-		if err := certs[i-1].CheckSignatureFrom(certs[i]); err != nil {
-			return fmt.Errorf("invalid leaf-first chain: %w", err)
-		}
-		intermediates.AddCert(certs[i])
+	// Certificate.Verify checks extended key usages but ignores the leaf's
+	// keyUsage bits. If the issuer supplied keyUsage it must permit TLS signing.
+	if leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 && slices.ContainsFunc(leaf.Extensions, func(ext pkix.Extension) bool {
+		return ext.Id.Equal(asn1.ObjectIdentifier{2, 5, 29, 15})
+	}) {
+		return errors.New("issued certificate key usage excludes digital signatures")
 	}
-	if _, err := leaf.Verify(x509.VerifyOptions{
-		Roots: roots, Intermediates: intermediates, CurrentTime: now,
-		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}); err != nil {
-		return fmt.Errorf("verify issued certificate: %w", err)
+	deadline, err := obj.renewalTime(certs, roots, now)
+	if err != nil {
+		return err
 	}
-	if !now.Before(obj.renewalTime(leaf)) {
+	if !now.Before(deadline) {
 		return errors.New("certificate is due for renewal")
 	}
 	return nil
+}
+
+// renewalTime uses the validity shared by the leaf, intermediates, and trust
+// anchor. Any one verified path suffices when a bundle contains alternate roots.
+func (obj *X509CertificateRes) renewalTime(certs []*x509.Certificate, roots *x509.CertPool, now time.Time) (time.Time, error) {
+	intermediates := x509.NewCertPool()
+	for i := 1; i < len(certs); i++ {
+		if err := certs[i-1].CheckSignatureFrom(certs[i]); err != nil {
+			return time.Time{}, fmt.Errorf("invalid leaf-first chain: %w", err)
+		}
+		intermediates.AddCert(certs[i])
+	}
+	paths, err := certs[0].Verify(x509.VerifyOptions{
+		Roots: roots, Intermediates: intermediates, CurrentTime: now,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+	if err != nil {
+		return time.Time{}, fmt.Errorf("verify issued certificate: %w", err)
+	}
+	var latest time.Time
+	for _, path := range paths {
+		start, end := path[0].NotBefore, path[0].NotAfter
+		for _, issuer := range path[1:] {
+			if issuer.NotBefore.After(start) {
+				start = issuer.NotBefore
+			}
+			if issuer.NotAfter.Before(end) {
+				end = issuer.NotAfter
+			}
+		}
+		window := min(time.Duration(obj.RenewBefore)*time.Second, end.Sub(start)/4)
+		if at := end.Add(-window); at.After(latest) {
+			latest = at
+		}
+	}
+	return latest, nil
 }
 
 func (obj *X509CertificateRes) submit(ctx context.Context, data []byte) ([]byte, error) {

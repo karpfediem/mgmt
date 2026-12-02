@@ -245,6 +245,7 @@ func TestX509CertificateVerify(t *testing.T) {
 		}},
 		{"CA", func(c *x509.Certificate) { c.IsCA = true }},
 		{"CRL signer", func(c *x509.Certificate) { c.KeyUsage |= x509.KeyUsageCRLSign }},
+		{"encipherment only", func(c *x509.Certificate) { c.KeyUsage = x509.KeyUsageKeyEncipherment }},
 		{"missing clientAuth", func(c *x509.Certificate) { c.ExtKeyUsage = nil }},
 		{"not valid yet", func(c *x509.Certificate) { c.NotBefore = time.Now().Add(time.Minute) }},
 	} {
@@ -257,6 +258,10 @@ func TestX509CertificateVerify(t *testing.T) {
 		})
 	}
 	leaf := f.leaf()
+	leaf.KeyUsage = 0 // An omitted keyUsage extension imposes no usage restriction.
+	if err := f.resource.verify(f.issue(t, leaf, &f.key.PublicKey), f.csr, roots, time.Now()); err != nil {
+		t.Fatalf("rejected TLS client leaf with omitted keyUsage: %v", err)
+	}
 	if err := f.resource.verify(f.issue(t, leaf, &f.caKey.PublicKey), f.csr, roots, time.Now()); err == nil {
 		t.Fatal("accepted a different public key")
 	}
@@ -279,17 +284,48 @@ func TestX509CertificateVerify(t *testing.T) {
 	}
 }
 
+func TestX509CertificateIntermediateRenewal(t *testing.T) {
+	f := newCertificateFixture(t)
+	now := time.Now().Truncate(time.Second)
+	intermediate := &x509.Certificate{
+		SerialNumber: big.NewInt(3), Subject: pkix.Name{CommonName: "intermediate"},
+		NotBefore: now, NotAfter: now.Add(12 * time.Minute),
+		BasicConstraintsValid: true, IsCA: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	issuerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuerPEM := f.issue(t, intermediate, &issuerKey.PublicKey)
+	issuers, err := x509CertificatePEMs(issuerPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.issuer, f.caKey = issuers[0], issuerKey
+	chain := append(f.issue(t, f.leaf(), &f.key.PublicKey), issuerPEM...)
+	roots, err := x509CertificateRoots(f.resource.IssuerCA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := now.Add(9 * time.Minute) // last quarter of the shared 12-minute lifetime
+	if err := f.resource.verify(chain, f.csr, roots, at.Add(-time.Second)); err != nil {
+		t.Fatalf("rejected before intermediate renewal time: %v", err)
+	}
+	if err := f.resource.verify(chain, f.csr, roots, at); err == nil {
+		t.Fatal("accepted a chain due for renewal before intermediate expiry")
+	}
+}
+
 func TestX509CertificateWatchRenewal(t *testing.T) {
 	f := newCertificateFixture(t)
 	now := time.Now().Truncate(time.Second)
-	leaf := f.leaf()
-	leaf.NotBefore = now
-	leaf.NotAfter = now.Add(3 * time.Second)
-	writeCertFixture(t, f.resource.Name(), f.issue(t, leaf, &f.key.PublicKey))
-	deadline := f.resource.renewalTime(leaf)
-	if deadline != leaf.NotAfter.Add(-750*time.Millisecond) {
-		t.Fatalf("unexpected short-lived certificate renewal time %v", deadline)
-	}
+	// The root exists only in the trust bundle and expires before the leaf.
+	shortRoot := *f.issuer
+	shortRoot.NotBefore = now
+	shortRoot.NotAfter = now.Add(3 * time.Second)
+	writeCertFixture(t, f.resource.IssuerCA, f.issue(t, &shortRoot, &f.caKey.PublicKey))
+	writeCertFixture(t, f.resource.Name(), f.issue(t, f.leaf(), &f.key.PublicKey))
+	deadline := shortRoot.NotAfter.Add(-750 * time.Millisecond)
 	events := make(chan struct{}, 10)
 	if err := f.resource.Init(&engine.Init{Event: func(ctx context.Context) error {
 		select {
@@ -335,6 +371,29 @@ func TestX509CertificateWatchRenewal(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("watch did not stop")
+	}
+}
+
+func TestX509CertificateAlternateRootRenewal(t *testing.T) {
+	f := newCertificateFixture(t)
+	now := time.Now().Truncate(time.Second)
+	shortRoot := *f.issuer
+	shortRoot.NotBefore = now
+	shortRoot.NotAfter = now.Add(4 * time.Minute)
+	certs, err := x509CertificatePEMs(f.issue(t, &shortRoot, &f.caKey.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(certs[0])
+	leaf := f.issue(t, f.leaf(), &f.key.PublicKey)
+	at := now.Add(3 * time.Minute)
+	if err := f.resource.verify(leaf, f.csr, roots, at); err == nil {
+		t.Fatal("accepted a chain with only a root due for renewal")
+	}
+	roots.AddCert(f.issuer) // the same issuing key is still trusted via this longer-lived root
+	if err := f.resource.verify(leaf, f.csr, roots, at); err != nil {
+		t.Fatalf("rejected a chain with an alternate current root: %v", err)
 	}
 }
 
