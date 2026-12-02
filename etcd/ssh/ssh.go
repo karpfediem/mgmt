@@ -56,7 +56,6 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/backoff"
 )
 
 const (
@@ -555,15 +554,12 @@ func (obj *World) Connect(ctx context.Context, init *engine.WorldInit) error {
 		return nil, fmt.Errorf("no ssh tunnels available") // TODO: better error message?
 	}
 
-	grpcConnectParams := grpc.ConnectParams{
-		Backoff: backoff.DefaultConfig,
-		//MinConnectTimeout: ???
-	}
 	cfg := clientv3.Config{
 		Endpoints: obj.Seeds,
 		TLS:       obj.TLS,
 		DialOptions: []grpc.DialOption{
-			grpc.WithConnectParams(grpcConnectParams),
+			// Keep gRPC's default handshake allowance for the SSH and TLS
+			// exchanges. DialTimeout below bounds the whole TLS connection.
 			grpc.WithContextDialer(grpcWithContextDialerFunc),
 		},
 	}
