@@ -1,7 +1,7 @@
 # Replace these placeholders with a derivation and its expected output path.
 nix:closure "example-realised-output" {
-	paths => ["/nix/store/11111111111111111111111111111111-example-output",],
-	realise_inputs => ["/nix/store/22222222222222222222222222222222-example-output.drv",],
+	paths => ["/nix/store/11111111111111111111111111111111-example-output"],
+	realise_inputs => ["/nix/store/22222222222222222222222222222222-example-output.drv"],
 	mode => "realise",
 	nix_store => "/nix/var/nix/profiles/default/bin/nix-store",
 }

@@ -54,26 +54,27 @@ const (
 	// KindNixClosure is the resource kind.
 	KindNixClosure = "nix:closure"
 
-	// NixClosureStatePresent declares that the requested store roots should be
-	// locally materialized.
+	// NixClosureStatePresent declares that the requested store roots should
+	// be locally materialized.
 	NixClosureStatePresent = "present"
 
-	// NixClosureModeVerify only verifies that desired paths are already valid.
+	// NixClosureModeVerify only verifies that desired paths are already
+	// valid.
 	NixClosureModeVerify = "verify"
 
 	// NixClosureModeSubstitute realizes paths with local builds disabled.
 	NixClosureModeSubstitute = "substitute"
 
-	// NixClosureModeRealise realizes paths with normal Nix behavior, including
-	// local builds when derivations are available.
+	// NixClosureModeRealise realizes paths with normal Nix behavior,
+	// including local builds when derivations are available.
 	NixClosureModeRealise = "realise"
 
 	// NixClosureModeRealize is accepted as a spelling alias for realise.
 	NixClosureModeRealize = "realize"
 )
 
-// NixClosureRes ensures that one or more Nix store roots are valid in the
-// local Nix store.
+// NixClosureRes ensures that one or more Nix store roots are valid in the local
+// Nix store.
 //
 // This resource does not manage services, deployment bundles, or gc roots. It
 // only expresses that certain store roots should be locally materialized.
