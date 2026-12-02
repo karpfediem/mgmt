@@ -1,0 +1,17 @@
+# Generate a persistent local identity and a PKCS#10 request for a service.
+file "/tmp/mgmt-pki/" {
+	state => "exists",
+	mode => "0700",
+}
+
+x509:key "/tmp/mgmt-pki/service.key" {
+	fingerprint_file => "/tmp/mgmt-pki/service.sha256",
+	Depend => File["/tmp/mgmt-pki/"],
+}
+
+x509:csr "/tmp/mgmt-pki/service.csr" {
+	key => "/tmp/mgmt-pki/service.key",
+	dns_names => ["service.example.org"],
+	uris => ["spiffe://example.org/service/demo"],
+	Depend => X509:Key["/tmp/mgmt-pki/service.key"],
+}
