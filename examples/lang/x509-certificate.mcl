@@ -4,6 +4,9 @@ x509:certificate "/tmp/mgmt-pki/service.pem" {
 	request => "/tmp/mgmt-pki/service.csr",
 	url => "https://issuer.example.org/certificates",
 	tls_ca => "/etc/pki/enrollment-https-ca.pem",
+	# For an endpoint requiring mutual TLS, supply both transport credentials.
+	# tls_client_cert => "/etc/pki/enrollment-client.pem",
+	# tls_client_key => "/etc/pki/enrollment-client.key",
 	issuer_ca => "/etc/pki/client-issuing-ca.pem",
 	renew_before => 300,
 }

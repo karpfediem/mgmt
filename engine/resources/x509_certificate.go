@@ -69,6 +69,11 @@ type X509CertificateRes struct {
 	URL string `lang:"url" yaml:"url"`
 	// TLSCA is the absolute path to the PEM trust anchors for the HTTPS server.
 	TLSCA string `lang:"tls_ca" yaml:"tls_ca"`
+	// TLSClientCert is an optional absolute path to the PEM client certificate
+	// chain used to authenticate to URL. Supply it together with TLSClientKey.
+	TLSClientCert string `lang:"tls_client_cert" yaml:"tls_client_cert"`
+	// TLSClientKey is the absolute path to the private key for TLSClientCert.
+	TLSClientKey string `lang:"tls_client_key" yaml:"tls_client_key"`
 	// IssuerCA is the absolute path to the PEM trust anchors for the issued certificate.
 	IssuerCA string `lang:"issuer_ca" yaml:"issuer_ca"`
 	// IssuerSubjectOIDs lists additional subject attributes the issuer may supply
@@ -84,14 +89,26 @@ func (obj *X509CertificateRes) Default() engine.Res {
 	return &X509CertificateRes{RenewBefore: 240}
 }
 
+func (obj *X509CertificateRes) inputPaths() []string {
+	paths := []string{obj.Request, obj.TLSCA, obj.IssuerCA}
+	if obj.TLSClientCert != "" || obj.TLSClientKey != "" {
+		paths = append(paths, obj.TLSClientCert, obj.TLSClientKey)
+	}
+	return paths
+}
+
 // Validate checks the enrollment endpoint and the input and output paths.
 func (obj *X509CertificateRes) Validate() error {
-	for _, path := range []string{obj.Name(), obj.Request, obj.TLSCA, obj.IssuerCA} {
+	if (obj.TLSClientCert == "") != (obj.TLSClientKey == "") {
+		return errors.New("tls_client_cert and tls_client_key must be supplied together")
+	}
+	inputs := obj.inputPaths()
+	for _, path := range append(inputs, obj.Name()) {
 		if !x509FilePath(path) {
 			return fmt.Errorf("expected a clean absolute file path, got %q", path)
 		}
 	}
-	if obj.Name() == obj.Request || obj.Name() == obj.TLSCA || obj.Name() == obj.IssuerCA {
+	if slices.Contains(inputs, obj.Name()) {
 		return errors.New("certificate destination must differ from its inputs")
 	}
 	endpoint, err := url.Parse(obj.URL)
@@ -135,7 +152,7 @@ func (obj *X509CertificateRes) Watch(ctx context.Context) error {
 		at, _ := obj.renewalTime(certs, roots, time.Now()) // the initial event handles invalid chains
 		return at
 	}
-	return x509WatchUntil(ctx, obj.init, deadline, obj.Request, obj.TLSCA, obj.IssuerCA, obj.Name())
+	return x509WatchUntil(ctx, obj.init, deadline, append(obj.inputPaths(), obj.Name())...)
 }
 
 func x509CertificatePEMs(data []byte) ([]*x509.Certificate, error) {
@@ -166,14 +183,17 @@ func x509CertificatePEMs(data []byte) ([]*x509.Certificate, error) {
 	return certs, nil
 }
 
-func x509CertificateRoots(path string) (*x509.CertPool, error) {
-	// Public, administrator-configured trust bundles may be symlinks, e.g.
-	// from /etc to an immutable package store.
+// Trust bundles and transport credentials may be managed through rotating symlinks.
+func x509ReadCredentialFile(path string) ([]byte, os.FileMode, error) {
 	target, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	data, _, err := x509ReadFile(target)
+	return x509ReadFile(target)
+}
+
+func x509CertificateRoots(path string) (*x509.CertPool, error) {
+	data, _, err := x509ReadCredentialFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -348,8 +368,27 @@ func (obj *X509CertificateRes) submit(ctx context.Context, data []byte) ([]byte,
 	if err != nil {
 		return nil, err
 	}
+	tlsConfig := &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	if obj.TLSClientCert != "" || obj.TLSClientKey != "" {
+		cert, _, err := x509ReadCredentialFile(obj.TLSClientCert)
+		if err != nil {
+			return nil, fmt.Errorf("read TLS client certificate: %w", err)
+		}
+		key, mode, err := x509ReadCredentialFile(obj.TLSClientKey)
+		if err != nil {
+			return nil, fmt.Errorf("read TLS client key: %w", err)
+		}
+		if mode.Perm()&0077 != 0 {
+			return nil, fmt.Errorf("%s permits group or other access to a private key", obj.TLSClientKey)
+		}
+		pair, err := tls.X509KeyPair(cert, key)
+		if err != nil {
+			return nil, fmt.Errorf("load TLS client key pair: %w", err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{pair}
+	}
 	transport := &http.Transport{
-		TLSClientConfig:        &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+		TLSClientConfig:        tlsConfig,
 		MaxResponseHeaderBytes: 16 * 1024,
 		DisableCompression:     true,
 	}
@@ -386,7 +425,8 @@ func (obj *X509CertificateRes) submit(ctx context.Context, data []byte) ([]byte,
 // CheckApply validates the installed certificate offline. Only apply can issue a
 // request, and the previous chain is replaced only after validating the response.
 func (obj *X509CertificateRes) CheckApply(ctx context.Context, apply bool) (bool, error) {
-	if err := x509DistinctDestination(obj.Name(), obj.Request, obj.TLSCA, obj.IssuerCA); err != nil {
+	inputs := obj.inputPaths()
+	if err := x509DistinctDestination(obj.Name(), inputs...); err != nil {
 		return false, err
 	}
 	request, _, err := x509ReadFile(obj.Request)
@@ -418,13 +458,14 @@ func (obj *X509CertificateRes) CheckApply(ctx context.Context, apply bool) (bool
 	if err := obj.verify(chain, csr, roots, time.Now()); err != nil {
 		return false, err
 	}
-	return false, x509WriteFile(obj.Name(), chain, 0600, false, obj.Request, obj.TLSCA, obj.IssuerCA)
+	return false, x509WriteFile(obj.Name(), chain, 0600, false, inputs...)
 }
 
 // Cmp compares enrollment resource inputs.
 func (obj *X509CertificateRes) Cmp(r engine.Res) error {
 	other, ok := r.(*X509CertificateRes)
 	if !ok || obj.Request != other.Request || obj.URL != other.URL || obj.TLSCA != other.TLSCA ||
+		obj.TLSClientCert != other.TLSClientCert || obj.TLSClientKey != other.TLSClientKey ||
 		obj.IssuerCA != other.IssuerCA || obj.RenewBefore != other.RenewBefore ||
 		!slices.Equal(obj.IssuerSubjectOIDs, other.IssuerSubjectOIDs) {
 		return errors.New("certificate enrollment settings differ")

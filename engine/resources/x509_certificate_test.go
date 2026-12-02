@@ -35,6 +35,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
@@ -218,6 +219,91 @@ func TestX509CertificateCheckApply(t *testing.T) {
 	before := requests.Load()
 	if ok, err := f.resource.CheckApply(ctx, true); ok || err == nil || requests.Load() != before {
 		t.Fatalf("untrusted HTTPS endpoint: ok=%v err=%v requests=%d", ok, err, requests.Load())
+	}
+}
+
+func TestX509CertificateMutualTLS(t *testing.T) {
+	f := newCertificateFixture(t)
+	clientKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPEM := f.issue(t, f.leaf(), &clientKey.PublicKey)
+	client, _ := pem.Decode(clientPEM)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(clientKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	issued := f.issue(t, f.leaf(), &f.key.PublicKey)
+
+	var redirectHandshakes atomic.Int32
+	redirect := httptest.NewUnstartedServer(http.NotFoundHandler())
+	redirect.TLS = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		redirectHandshakes.Add(1)
+		return nil, nil
+	}}
+	redirect.StartTLS()
+	defer redirect.Close()
+
+	var requests atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(body, f.request) || r.Method != http.MethodPost ||
+			r.Header.Get("Content-Type") != "application/pkcs10" {
+			t.Error("expected the signed request as the entire payload")
+		}
+		if len(r.TLS.VerifiedChains) == 0 || !bytes.Equal(r.TLS.VerifiedChains[0][0].Raw, client.Bytes) {
+			t.Error("unexpected HTTPS client identity")
+		}
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, redirect.URL, http.StatusTemporaryRedirect)
+			return
+		}
+		w.Write(issued)
+	}))
+	server.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: x509.NewCertPool()}
+	server.TLS.ClientCAs.AddCert(f.issuer)
+	server.StartTLS()
+	defer server.Close()
+	writeCertFixture(t, f.resource.TLSCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	f.resource.URL = server.URL
+	ctx := context.Background()
+	if _, err := f.resource.CheckApply(ctx, true); err == nil || requests.Load() != 0 {
+		t.Fatal("request accepted without client authentication")
+	}
+	dir := t.TempDir()
+	f.resource.TLSClientCert = filepath.Join(dir, "identity.pem")
+	writeCertFixture(t, f.resource.TLSClientCert, clientPEM)
+	if err := f.resource.Validate(); err == nil {
+		t.Fatal("accepted a TLS client certificate without a key")
+	}
+	f.resource.TLSClientKey = filepath.Join(dir, "identity.key")
+	writeCertFixture(t, f.resource.TLSClientKey, keyPEM)
+	if err := f.resource.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(f.resource.TLSClientKey, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.resource.CheckApply(ctx, true); err == nil || requests.Load() != 0 {
+		t.Fatal("used a TLS client key readable by other users")
+	}
+	if err := os.Chmod(f.resource.TLSClientKey, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.resource.URL = server.URL + "/redirect"
+	if _, err := f.resource.CheckApply(ctx, true); err == nil || requests.Load() != 1 || redirectHandshakes.Load() != 0 {
+		t.Fatal("expected a rejected redirect without a TLS handshake at the redirected origin")
+	}
+	f.resource.URL = server.URL
+	if ok, err := f.resource.CheckApply(ctx, true); ok || err != nil || requests.Load() != 2 {
+		t.Fatalf("issue with mTLS: ok=%v err=%v requests=%d", ok, err, requests.Load())
+	}
+	if !bytes.Equal(readX509TestFile(t, f.resource.Name()), issued) ||
+		!bytes.Equal(readX509TestFile(t, f.resource.TLSClientKey), keyPEM) {
+		t.Fatal("issued chain or transport key changed")
 	}
 }
 
@@ -474,7 +560,11 @@ func TestX509CertificateRejectsAliasedInputs(t *testing.T) {
 	if err := os.Symlink(filepath.Dir(f.resource.Request), aliasDir); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{f.resource.Request, f.resource.IssuerCA, f.resource.TLSCA} {
+	f.resource.TLSClientCert = filepath.Join(filepath.Dir(f.resource.Request), "auth.pem")
+	f.resource.TLSClientKey = filepath.Join(filepath.Dir(f.resource.Request), "auth.key")
+	writeCertFixture(t, f.resource.TLSClientCert, []byte("certificate input"))
+	writeCertFixture(t, f.resource.TLSClientKey, []byte("private key input"))
+	for _, path := range []string{f.resource.Request, f.resource.IssuerCA, f.resource.TLSCA, f.resource.TLSClientCert, f.resource.TLSClientKey} {
 		f.resource.SetName(filepath.Join(aliasDir, filepath.Base(path)))
 		before := readX509TestFile(t, path)
 		if _, err := f.resource.CheckApply(context.Background(), true); err == nil {
