@@ -68,6 +68,7 @@ type RecWatcher struct {
 	watcher  *fsnotify.Watcher
 	watches  map[string]struct{}
 	events   chan *Event // one channel for events and err...
+	ready    chan struct{}
 	closed   bool        // is the events channel closed?
 	mutex    sync.Mutex  // lock guarding the channel closing
 	wg       sync.WaitGroup
@@ -89,6 +90,7 @@ func (obj *RecWatcher) Init() error {
 	obj.watcher = nil
 	obj.watches = make(map[string]struct{})
 	obj.events = make(chan *Event)
+	obj.ready = make(chan struct{})
 	obj.exit = make(chan struct{})
 	obj.isDir = strings.HasSuffix(obj.Path, "/") // dirs have trailing slashes
 	obj.safename = path.Clean(obj.Path)          // no trailing slash
@@ -165,6 +167,10 @@ func (obj *RecWatcher) Close() error {
 // Events returns a channel of events. These include events for errors.
 func (obj *RecWatcher) Events() chan *Event { return obj.events }
 
+// Ready closes after the first filesystem watch is installed. A caller waiting
+// for readiness must also consume Events for startup errors.
+func (obj *RecWatcher) Ready() <-chan struct{} { return obj.ready }
+
 // Watch is the primary listener for this resource and it outputs events.
 // XXX: This should take a ctx instead of using Close()?
 func (obj *RecWatcher) Watch() error {
@@ -178,6 +184,7 @@ func (obj *RecWatcher) Watch() error {
 	var deltaDepth int                        // depth delta between watcher and event
 	var send = false                          // send event?
 	var body *fsnotify.Event
+	ready := obj.ready
 
 	for {
 		if index < 1 || index > len(patharray) {
@@ -217,6 +224,10 @@ func (obj *RecWatcher) Watch() error {
 			return fmt.Errorf("unknown error: %v", err)
 		}
 
+		if ready != nil {
+			close(ready)
+			ready = nil
+		}
 		select {
 		case event, ok := <-obj.watcher.Events:
 			if !ok {

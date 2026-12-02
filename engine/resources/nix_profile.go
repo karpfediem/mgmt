@@ -128,14 +128,14 @@ func (obj *NixProfileRes) Watch(ctx context.Context) error {
 		return err
 	}
 	defer watcher.Close()
-	if err := obj.init.Event(ctx); err != nil {
-		return err
-	}
 
+	ready := watcher.Ready()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-ready:
+			ready = nil // Initial check after the directory watch is installed.
 		case event, ok := <-watcher.Events():
 			if !ok {
 				if ctx.Err() != nil {
@@ -150,9 +150,9 @@ func (obj *NixProfileRes) Watch(ctx context.Context) error {
 			if filepath.Dir(path) == parent && path != obj.Name() && !obj.generation(path) {
 				continue // unrelated entry in a shared profiles directory
 			}
-			if err := obj.init.Event(ctx); err != nil {
-				return err
-			}
+		}
+		if err := obj.init.Event(ctx); err != nil {
+			return err
 		}
 	}
 }
