@@ -127,7 +127,7 @@ func (obj *NixProfileRes) Watch(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer watcher.Cleanup()
+	defer watcher.Close()
 	if err := obj.init.Event(ctx); err != nil {
 		return err
 	}
