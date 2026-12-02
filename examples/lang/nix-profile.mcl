@@ -1,0 +1,13 @@
+# Choose a substitutable output and a dedicated profile owned by the mgmt user.
+$out = "/nix/store/00000000000000000000000000000000-example"
+
+nix:closure "tools-output" {
+	paths => [$out],
+	mode => "substitute",
+}
+
+nix:profile "/home/alice/.local/state/nix/profiles/tools" {
+	target => $out,
+
+	Depend => Nix:Closure["tools-output"],
+}
