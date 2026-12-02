@@ -1,0 +1,9 @@
+# The enrollment endpoint accepts a PKCS#10 PEM and returns a TLS client chain.
+# Provision both public CA files and the request before applying this graph.
+x509:certificate "/tmp/mgmt-pki/service.pem" {
+	request => "/tmp/mgmt-pki/service.csr",
+	url => "https://issuer.example.org/certificates",
+	tls_ca => "/etc/pki/enrollment-https-ca.pem",
+	issuer_ca => "/etc/pki/client-issuing-ca.pem",
+	renew_before => 300,
+}
