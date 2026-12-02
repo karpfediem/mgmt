@@ -35,13 +35,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -58,12 +56,7 @@ func newX509TestKey(t *testing.T) *X509KeyRes {
 	if err != nil {
 		t.Fatal(err)
 	}
-	obj := res.(*X509KeyRes)
-	obj.FingerprintFile = obj.Name() + ".sha256"
-	if !obj.Create {
-		t.Fatal("expected creation to be enabled by default")
-	}
-	return obj
+	return res.(*X509KeyRes)
 }
 
 func checkX509Resource(t *testing.T, res engine.Res, apply, want bool) {
@@ -83,60 +76,26 @@ func readX509TestFile(t *testing.T, path string) []byte {
 	return data
 }
 
-func TestX509KeyIdentityPin(t *testing.T) {
+func TestX509KeyCreationAndRecovery(t *testing.T) {
 	obj := newX509TestKey(t)
 	checkX509Resource(t, obj, false, false)
-	_, err := os.Stat(obj.Name())
-	if !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(obj.Name()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("check-only created the key: %v", err)
 	}
 	checkX509Resource(t, obj, true, false)
 	first := readX509TestFile(t, obj.Name())
-	key, err := x509ReadPrivateKey(obj.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	spki, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin := readX509TestFile(t, obj.FingerprintFile)
-	if string(pin) != fmt.Sprintf("%x\n", sha256.Sum256(spki)) {
-		t.Fatalf("unexpected fingerprint %q", pin)
-	}
-	obj.Create = false
 	checkX509Resource(t, obj, true, true)
-	if err := os.Remove(obj.FingerprintFile); err != nil {
+	if !bytes.Equal(first, readX509TestFile(t, obj.Name())) {
+		t.Fatal("replaced a valid identity")
+	}
+	if err := os.Remove(obj.Name()); err != nil {
 		t.Fatal(err)
 	}
 	checkX509Resource(t, obj, false, false)
 	checkX509Resource(t, obj, true, false)
-	if !bytes.Equal(first, readX509TestFile(t, obj.Name())) || !bytes.Equal(pin, readX509TestFile(t, obj.FingerprintFile)) {
-		t.Fatal("recovering a missing fingerprint rotated the identity")
-	}
-
-	if err := os.WriteFile(obj.FingerprintFile, []byte("different\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := obj.CheckApply(context.Background(), true); err == nil {
-		t.Fatal("accepted a conflicting fingerprint")
-	}
-	if !bytes.Equal(first, readX509TestFile(t, obj.Name())) || string(readX509TestFile(t, obj.FingerprintFile)) != "different\n" {
-		t.Fatal("overwrote a conflicting identity")
-	}
-	obj.Create = true
-	if err := os.Remove(obj.Name()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := obj.CheckApply(context.Background(), true); err == nil {
-		t.Fatal("generated a replacement for a pinned, missing key")
-	}
-	if err := os.Remove(obj.FingerprintFile); err != nil {
-		t.Fatal(err)
-	}
-	obj.Create = false
-	if _, err := obj.CheckApply(context.Background(), true); err == nil {
-		t.Fatal("created a missing key with create=false")
+	checkX509Resource(t, obj, true, true)
+	if bytes.Equal(first, readX509TestFile(t, obj.Name())) {
+		t.Fatal("missing key was not newly generated")
 	}
 }
 
@@ -265,10 +224,6 @@ func TestX509CSRConvergence(t *testing.T) {
 
 func TestX509ResourceValidation(t *testing.T) {
 	key := newX509TestKey(t)
-	key.FingerprintFile = key.Name()
-	if key.Validate() == nil {
-		t.Fatal("key path aliases fingerprint")
-	}
 	csr := &X509CSRRes{Key: key.Name()}
 	csr.SetName(key.Name())
 	if csr.Validate() == nil {
@@ -286,25 +241,13 @@ func TestX509ResourceValidation(t *testing.T) {
 	}
 }
 
-func TestX509KeyAndCSRRejectPathAliases(t *testing.T) {
+func TestX509CSRRejectsAliasedKey(t *testing.T) {
 	key := newX509TestKey(t)
 	aliasDir := filepath.Join(t.TempDir(), "alias")
 	keyAlias := filepath.Join(aliasDir, filepath.Base(key.Name()))
-	key.FingerprintFile = keyAlias
-	if err := key.Validate(); err != nil {
-		t.Fatalf("declaration with a pending directory: %v", err)
-	}
 	if err := os.Symlink(filepath.Dir(key.Name()), aliasDir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := key.CheckApply(context.Background(), true); err == nil {
-		t.Fatal("created a key at its fingerprint location")
-	}
-	if _, err := os.Stat(key.Name()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("key created before alias check: %v", err)
-	}
-
-	key.FingerprintFile = ""
 	checkX509Resource(t, key, true, false)
 	before := readX509TestFile(t, key.Name())
 	csr := &X509CSRRes{Key: key.Name()}

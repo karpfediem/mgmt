@@ -30,12 +30,10 @@
 package resources
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -56,19 +54,11 @@ func init() {
 type X509KeyRes struct {
 	traits.Base
 	init *engine.Init
-
-	// Create permits generating a missing key. It defaults to true.
-	Create bool `lang:"create" yaml:"create"`
-
-	// FingerprintFile stores the lowercase hex SHA-256 digest of the DER
-	// SubjectPublicKeyInfo followed by a newline. An existing fingerprint
-	// pins the identity, including if the private key subsequently goes missing.
-	FingerprintFile string `lang:"fingerprint_file" yaml:"fingerprint_file"`
 }
 
 // Default returns the resource defaults.
 func (obj *X509KeyRes) Default() engine.Res {
-	return &X509KeyRes{Create: true}
+	return &X509KeyRes{}
 }
 
 // Validate checks the declared credential paths.
@@ -76,9 +66,7 @@ func (obj *X509KeyRes) Validate() error {
 	if !x509FilePath(obj.Name()) {
 		return fmt.Errorf("resource name must be an absolute file path")
 	}
-	if path := obj.FingerprintFile; path != "" && (!x509FilePath(path) || path == obj.Name()) {
-		return fmt.Errorf("fingerprint_file must be a distinct absolute file path")
-	}
+
 	return nil
 }
 
@@ -91,106 +79,44 @@ func (obj *X509KeyRes) Init(init *engine.Init) error {
 // Cleanup releases resource state.
 func (obj *X509KeyRes) Cleanup() error { return nil }
 
-// Watch monitors the private key and its optional identity pin.
+// Watch monitors the private key.
 func (obj *X509KeyRes) Watch(ctx context.Context) error {
-	return x509Watch(ctx, obj.init, obj.Name(), obj.FingerprintFile)
+	return x509Watch(ctx, obj.init, obj.Name())
 }
 
-// CheckApply validates the existing identity and completes interrupted first-use
-// provisioning. Exclusive publication also preserves a concurrent creator's key.
+// CheckApply ensures the key exists, keeping any previously generated valid key.
+// Exclusive publication also preserves a concurrent creator's key.
 func (obj *X509KeyRes) CheckApply(ctx context.Context, apply bool) (bool, error) {
-	if err := x509DistinctDestination(obj.Name(), obj.FingerprintFile); err != nil {
+	_, err := x509ReadPrivateKey(obj.Name())
+	if err == nil {
+		return true, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
 		return false, err
-	}
-	var pin []byte
-	pinned := false
-	if obj.FingerprintFile != "" {
-		data, _, err := x509ReadFile(obj.FingerprintFile)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return false, err
-		}
-		pin, pinned = data, err == nil
-	}
-	key, err := x509ReadPrivateKey(obj.Name())
-	created := false
-	if errors.Is(err, os.ErrNotExist) {
-		if pinned || !obj.Create {
-			return false, fmt.Errorf("private key missing at %s", obj.Name())
-		}
-		if !apply {
-			return false, nil
-		}
-		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			return false, err
-		}
-		der, err := x509.MarshalPKCS8PrivateKey(key)
-		if err != nil {
-			return false, err
-		}
-		data := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-		if err := x509WriteFile(obj.Name(), data, 0600, true, obj.FingerprintFile); err != nil {
-			if !errors.Is(err, os.ErrExist) {
-				return false, err
-			}
-			key, err = x509ReadPrivateKey(obj.Name())
-			if err != nil {
-				return false, err
-			}
-		}
-		created = true
-	} else if err != nil {
-		return false, err
-	}
-	if obj.FingerprintFile == "" {
-		return !created, nil
-	}
-
-	spki, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
-	if err != nil {
-		return false, err
-	}
-	want := fmt.Appendf(nil, "%x\n", sha256.Sum256(spki))
-	if pinned {
-		if !bytes.Equal(pin, want) {
-			return false, fmt.Errorf("private key does not match %s", obj.FingerprintFile)
-		}
-		return !created, nil
 	}
 	if !apply {
 		return false, nil
 	}
-	if err := x509WriteFile(obj.FingerprintFile, want, 0644, true, obj.Name()); err != nil {
-		if !errors.Is(err, os.ErrExist) {
-			return false, err
-		}
-		pin, _, err = x509ReadFile(obj.FingerprintFile)
-		if err != nil {
-			return false, err
-		}
-		if !bytes.Equal(pin, want) {
-			return false, fmt.Errorf("private key does not match %s", obj.FingerprintFile)
-		}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return false, err
 	}
-	return false, nil
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return false, err
+	}
+	data := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	err = x509WriteFile(obj.Name(), data, 0600, true)
+	if errors.Is(err, os.ErrExist) {
+		_, err = x509ReadPrivateKey(obj.Name())
+	}
+	return false, err
 }
 
 // Cmp compares two declarations.
 func (obj *X509KeyRes) Cmp(other engine.Res) error {
-	res, ok := other.(*X509KeyRes)
-	if !ok || obj.Create != res.Create || obj.FingerprintFile != res.FingerprintFile {
-		return fmt.Errorf("key declarations differ")
+	if _, ok := other.(*X509KeyRes); !ok {
+		return fmt.Errorf("resource is not an x509:key")
 	}
-	return nil
-}
-
-// UnmarshalYAML preserves defaults for omitted fields.
-func (obj *X509KeyRes) UnmarshalYAML(unmarshal func(interface{}) error) error {
-	type rawRes X509KeyRes
-	res := rawRes(*obj.Default().(*X509KeyRes))
-	if err := unmarshal(&res); err != nil {
-		return err
-	}
-	*obj = X509KeyRes(res)
 	return nil
 }

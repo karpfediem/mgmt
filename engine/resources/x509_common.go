@@ -91,21 +91,7 @@ func x509DistinctDestination(path string, inputs ...string) error {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		same := path == input || (dest != nil && source != nil && os.SameFile(dest, source))
-		if !same && dest == nil && source == nil && filepath.Base(path) == filepath.Base(input) {
-			// A new key and its fingerprint can refer to the same yet-to-be-
-			// created file through two names for its parent directory.
-			a, err := os.Stat(filepath.Dir(path))
-			if err != nil {
-				return err
-			}
-			b, err := os.Stat(filepath.Dir(input))
-			if err != nil {
-				return err
-			}
-			same = os.SameFile(a, b)
-		}
-		if same {
+		if path == input || (dest != nil && source != nil && os.SameFile(dest, source)) {
 			return fmt.Errorf("credential destination %q aliases %q", path, input)
 		}
 	}
@@ -162,10 +148,18 @@ func x509WriteFile(path string, data []byte, mode os.FileMode, exclusive bool, i
 	return dir.Sync()
 }
 
-func x509DecodePEM(data []byte, kind string) ([]byte, error) {
+func x509SinglePEM(data []byte) (*pem.Block, error) {
 	data = bytes.TrimSpace(data)
 	block, rest := pem.Decode(data)
-	if !bytes.HasPrefix(data, []byte("-----BEGIN "+kind+"-----")) || block == nil || block.Type != kind || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 || bytes.Count(data, []byte("-----BEGIN ")) != 1 {
+	if block == nil || !bytes.HasPrefix(data, []byte("-----BEGIN "+block.Type+"-----")) || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 || bytes.Count(data, []byte("-----BEGIN ")) != 1 {
+		return nil, errors.New("expected a single unencrypted PEM block")
+	}
+	return block, nil
+}
+
+func x509DecodePEM(data []byte, kind string) ([]byte, error) {
+	block, err := x509SinglePEM(data)
+	if err != nil || block.Type != kind {
 		return nil, fmt.Errorf("expected a single %s PEM block", kind)
 	}
 	return block.Bytes, nil
@@ -185,6 +179,17 @@ func x509ParsePrivateKey(data []byte) (*ecdsa.PrivateKey, error) {
 		return nil, fmt.Errorf("expected an ECDSA P-256 private key")
 	}
 	return key, nil
+}
+
+func x509ParseSignedCSR(der []byte) (*x509.CertificateRequest, error) {
+	csr, err := x509.ParseCertificateRequest(der)
+	if err != nil {
+		return nil, err
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return nil, fmt.Errorf("invalid request signature: %w", err)
+	}
+	return csr, nil
 }
 
 func x509ReadPrivateKey(path string) (*ecdsa.PrivateKey, error) {

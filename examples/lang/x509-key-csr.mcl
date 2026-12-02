@@ -5,7 +5,6 @@ file "/tmp/mgmt-pki/" {
 }
 
 x509:key "/tmp/mgmt-pki/service.key" {
-	fingerprint_file => "/tmp/mgmt-pki/service.sha256",
 	Depend => File["/tmp/mgmt-pki/"],
 }
 
@@ -14,4 +13,9 @@ x509:csr "/tmp/mgmt-pki/service.csr" {
 	dns_names => ["service.example.org"],
 	uris => ["spiffe://example.org/service/demo"],
 	Depend => X509:Key["/tmp/mgmt-pki/service.key"],
+}
+
+x509:fingerprint "/tmp/mgmt-pki/service.sha256" {
+	source => "/tmp/mgmt-pki/service.csr",
+	Depend => X509:Csr["/tmp/mgmt-pki/service.csr"],
 }

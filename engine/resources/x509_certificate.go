@@ -215,14 +215,7 @@ func x509CertificateRequest(data []byte) (*x509.CertificateRequest, error) {
 	if len(data) > 16*1024 {
 		return nil, errors.New("expected one PKCS#10 request of at most 16 KiB")
 	}
-	csr, err := x509.ParseCertificateRequest(der)
-	if err != nil {
-		return nil, err
-	}
-	if err := csr.CheckSignature(); err != nil {
-		return nil, fmt.Errorf("invalid request signature: %w", err)
-	}
-	return csr, nil
+	return x509ParseSignedCSR(der)
 }
 
 // Compare signed GeneralName values instead of just the DNS, IP, email, and
