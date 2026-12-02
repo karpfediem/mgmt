@@ -198,6 +198,9 @@ func (obj *X509CSRRes) matches(data []byte, key *ecdsa.PrivateKey) bool {
 // CheckApply verifies the signature and the complete requested identity before
 // deciding whether to create a fresh CSR. Check-only runs never sign.
 func (obj *X509CSRRes) CheckApply(ctx context.Context, apply bool) (bool, error) {
+	if err := x509DistinctDestination(obj.Name(), obj.Key); err != nil {
+		return false, err
+	}
 	key, err := x509ReadPrivateKey(obj.Key)
 	if err != nil {
 		return false, err
@@ -226,7 +229,7 @@ func (obj *X509CSRRes) CheckApply(ctx context.Context, apply bool) (bool, error)
 		return false, err
 	}
 	data = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
-	return false, x509WriteFile(obj.Name(), data, 0644, false)
+	return false, x509WriteFile(obj.Name(), data, 0644, false, obj.Key)
 }
 
 // Cmp compares two declarations.

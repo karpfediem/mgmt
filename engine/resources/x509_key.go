@@ -99,6 +99,9 @@ func (obj *X509KeyRes) Watch(ctx context.Context) error {
 // CheckApply validates the existing identity and completes interrupted first-use
 // provisioning. Exclusive publication also preserves a concurrent creator's key.
 func (obj *X509KeyRes) CheckApply(ctx context.Context, apply bool) (bool, error) {
+	if err := x509DistinctDestination(obj.Name(), obj.FingerprintFile); err != nil {
+		return false, err
+	}
 	var pin []byte
 	pinned := false
 	if obj.FingerprintFile != "" {
@@ -126,7 +129,7 @@ func (obj *X509KeyRes) CheckApply(ctx context.Context, apply bool) (bool, error)
 			return false, err
 		}
 		data := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-		if err := x509WriteFile(obj.Name(), data, 0600, true); err != nil {
+		if err := x509WriteFile(obj.Name(), data, 0600, true, obj.FingerprintFile); err != nil {
 			if !errors.Is(err, os.ErrExist) {
 				return false, err
 			}
@@ -157,7 +160,7 @@ func (obj *X509KeyRes) CheckApply(ctx context.Context, apply bool) (bool, error)
 	if !apply {
 		return false, nil
 	}
-	if err := x509WriteFile(obj.FingerprintFile, want, 0644, true); err != nil {
+	if err := x509WriteFile(obj.FingerprintFile, want, 0644, true, obj.Name()); err != nil {
 		if !errors.Is(err, os.ErrExist) {
 			return false, err
 		}

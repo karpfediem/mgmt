@@ -399,3 +399,78 @@ func TestX509CertificateWatchLinkedTrustBundle(t *testing.T) {
 		t.Fatalf("cancel: %v", err)
 	}
 }
+
+func TestX509CertificateRejectsAliasedInputs(t *testing.T) {
+	f := newCertificateFixture(t)
+	issued := f.issue(t, f.leaf(), &f.key.PublicKey)
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Write(issued)
+	}))
+	defer server.Close()
+	writeCertFixture(t, f.resource.TLSCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	f.resource.URL = server.URL
+	aliasDir := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(filepath.Dir(f.resource.Request), aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{f.resource.Request, f.resource.IssuerCA, f.resource.TLSCA} {
+		f.resource.SetName(filepath.Join(aliasDir, filepath.Base(path)))
+		before := readX509TestFile(t, path)
+		if _, err := f.resource.CheckApply(context.Background(), true); err == nil {
+			t.Fatalf("accepted %s as the certificate output", path)
+		}
+		if requests.Load() != 0 || !bytes.Equal(before, readX509TestFile(t, path)) {
+			t.Fatalf("submitted a request or rewrote %s", path)
+		}
+	}
+	trustLink := filepath.Join(t.TempDir(), "linked-issuer.pem")
+	if err := os.Symlink(f.resource.IssuerCA, trustLink); err != nil {
+		t.Fatal(err)
+	}
+	f.resource.SetName(f.resource.IssuerCA)
+	f.resource.IssuerCA = trustLink
+	before := readX509TestFile(t, trustLink)
+	if _, err := f.resource.CheckApply(context.Background(), true); err == nil {
+		t.Fatal("accepted a certificate output referenced by the issuer CA symlink")
+	}
+	if requests.Load() != 0 || !bytes.Equal(before, readX509TestFile(t, trustLink)) {
+		t.Fatal("submitted a request or replaced the CA symlink target")
+	}
+}
+
+func TestX509CertificateOutputRetargetedDuringEnrollment(t *testing.T) {
+	f := newCertificateFixture(t)
+	issued := f.issue(t, f.leaf(), &f.key.PublicKey)
+	aliasDir := filepath.Join(t.TempDir(), "output")
+	if err := os.Symlink(t.TempDir(), aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	// The output initially has its own directory. While issuance is in flight,
+	// retarget that directory to the directory containing the request.
+	f.resource.SetName(filepath.Join(aliasDir, filepath.Base(f.resource.Request)))
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		next := aliasDir + ".next"
+		if err := os.Symlink(filepath.Dir(f.resource.Request), next); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := os.Rename(next, aliasDir); err != nil {
+			t.Error(err)
+			return
+		}
+		w.Write(issued)
+	}))
+	defer server.Close()
+	f.resource.URL = server.URL
+	writeCertFixture(t, f.resource.TLSCA, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	if _, err := f.resource.CheckApply(context.Background(), true); err == nil {
+		t.Fatal("accepted the changed output location")
+	}
+	if requests.Load() != 1 || !bytes.Equal(f.request, readX509TestFile(t, f.resource.Request)) {
+		t.Fatal("response publication replaced the original request")
+	}
+}

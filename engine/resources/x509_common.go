@@ -36,6 +36,7 @@ import (
 	"crypto/elliptic"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -75,10 +76,53 @@ func x509ReadFile(path string) ([]byte, os.FileMode, error) {
 	return data, info.Mode(), err
 }
 
+// x509DistinctDestination checks the live filesystem, including hard links,
+// symlinked parents and CA bundles whose final component is a symlink.
+func x509DistinctDestination(path string, inputs ...string) error {
+	dest, err := os.Stat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, input := range inputs {
+		if input == "" {
+			continue
+		}
+		source, err := os.Stat(input)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		same := path == input || (dest != nil && source != nil && os.SameFile(dest, source))
+		if !same && dest == nil && source == nil && filepath.Base(path) == filepath.Base(input) {
+			// A new key and its fingerprint can refer to the same yet-to-be-
+			// created file through two names for its parent directory.
+			a, err := os.Stat(filepath.Dir(path))
+			if err != nil {
+				return err
+			}
+			b, err := os.Stat(filepath.Dir(input))
+			if err != nil {
+				return err
+			}
+			same = os.SameFile(a, b)
+		}
+		if same {
+			return fmt.Errorf("credential destination %q aliases %q", path, input)
+		}
+	}
+	return nil
+}
+
 // x509WriteFile publishes only complete credentials. Exclusive creation ensures
 // that another resource invocation cannot replace an established identity.
-func x509WriteFile(path string, data []byte, mode os.FileMode, exclusive bool) error {
-	dir, err := os.Open(filepath.Dir(path))
+func x509WriteFile(path string, data []byte, mode os.FileMode, exclusive bool, inputs ...string) error {
+	// Use one resolved directory for staging, alias checks and publication.
+	// Rotating a symlink in the original path must not redirect the rename.
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	path = filepath.Join(parent, filepath.Base(path))
+	dir, err := os.Open(parent)
 	if err != nil {
 		return err
 	}
@@ -99,6 +143,10 @@ func x509WriteFile(path string, data []byte, mode os.FileMode, exclusive bool) e
 		return err
 	}
 	if err := tmp.Close(); err != nil {
+		return err
+	}
+	// A trust or directory link may have changed during issuance or staging.
+	if err := x509DistinctDestination(path, inputs...); err != nil {
 		return err
 	}
 	if exclusive {

@@ -285,3 +285,48 @@ func TestX509ResourceValidation(t *testing.T) {
 		t.Fatal("accepted a non-IA5 DNS SAN")
 	}
 }
+
+func TestX509KeyAndCSRRejectPathAliases(t *testing.T) {
+	key := newX509TestKey(t)
+	aliasDir := filepath.Join(t.TempDir(), "alias")
+	keyAlias := filepath.Join(aliasDir, filepath.Base(key.Name()))
+	key.FingerprintFile = keyAlias
+	if err := key.Validate(); err != nil {
+		t.Fatalf("declaration with a pending directory: %v", err)
+	}
+	if err := os.Symlink(filepath.Dir(key.Name()), aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := key.CheckApply(context.Background(), true); err == nil {
+		t.Fatal("created a key at its fingerprint location")
+	}
+	if _, err := os.Stat(key.Name()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("key created before alias check: %v", err)
+	}
+
+	key.FingerprintFile = ""
+	checkX509Resource(t, key, true, false)
+	before := readX509TestFile(t, key.Name())
+	csr := &X509CSRRes{Key: key.Name()}
+	csr.SetName(keyAlias)
+	for _, apply := range []bool{false, true} {
+		if _, err := csr.CheckApply(context.Background(), apply); err == nil {
+			t.Fatalf("accepted CSR at key location with apply=%t", apply)
+		}
+	}
+	if !bytes.Equal(before, readX509TestFile(t, key.Name())) {
+		t.Fatal("replaced a private key with a CSR")
+	}
+
+	hardLink := filepath.Join(t.TempDir(), "hard-link.pem")
+	if err := os.Link(key.Name(), hardLink); err != nil {
+		t.Fatal(err)
+	}
+	csr.SetName(hardLink)
+	if _, err := csr.CheckApply(context.Background(), true); err == nil {
+		t.Fatal("accepted hard-linked input and output")
+	}
+	if !bytes.Equal(before, readX509TestFile(t, hardLink)) {
+		t.Fatal("replaced a hard-linked key with a CSR")
+	}
+}

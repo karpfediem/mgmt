@@ -359,6 +359,9 @@ func (obj *X509CertificateRes) submit(ctx context.Context, data []byte) ([]byte,
 // CheckApply validates the installed certificate offline. Only apply can issue a
 // request, and the previous chain is replaced only after validating the response.
 func (obj *X509CertificateRes) CheckApply(ctx context.Context, apply bool) (bool, error) {
+	if err := x509DistinctDestination(obj.Name(), obj.Request, obj.TLSCA, obj.IssuerCA); err != nil {
+		return false, err
+	}
 	request, _, err := x509ReadFile(obj.Request)
 	if err != nil {
 		return false, err
@@ -388,7 +391,7 @@ func (obj *X509CertificateRes) CheckApply(ctx context.Context, apply bool) (bool
 	if err := obj.verify(chain, csr, roots, time.Now()); err != nil {
 		return false, err
 	}
-	return false, x509WriteFile(obj.Name(), chain, 0600, false)
+	return false, x509WriteFile(obj.Name(), chain, 0600, false, obj.Request, obj.TLSCA, obj.IssuerCA)
 }
 
 // Cmp compares enrollment resource inputs.
