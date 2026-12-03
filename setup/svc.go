@@ -116,6 +116,10 @@ func (obj *Svc) Run(ctx context.Context) error {
 			argv = append(argv, fmt.Sprintf("--ssh-hostkey=%s", s))
 		}
 
+		if s := obj.SetupSvcArgs.SSHKnownHosts; s != "" {
+			argv = append(argv, fmt.Sprintf("--ssh-known-hosts=%s", s))
+		}
+
 		if s := obj.SetupSvcArgs.SSHID; s != "" {
 			argv = append(argv, fmt.Sprintf("--ssh-id=%s", s))
 		}

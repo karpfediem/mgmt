@@ -163,13 +163,14 @@ type SetupPkgArgs struct {
 // SetupSvcArgs is the setup service CLI parsing structure and type of the
 // parsed result.
 type SetupSvcArgs struct {
-	BinaryPath string `arg:"--binary-path" help:"path to the binary"`
-	SSHURL     string `arg:"--ssh-url" help:"transport the etcd client connection over SSH to this server"`
-	SSHHostKey string `arg:"--ssh-hostkey" help:"use this ssh known hosts key when connecting over SSH"`
-	SSHID      string `arg:"--ssh-id" help:"private key for SSH client auth"`
-	EtcdKey    string `arg:"--etcd-key" help:"private key for etcd TLS client auth"`
-	EtcdCert   string `arg:"--etcd-cert" help:"PEM client certificate chain for etcd TLS client auth"`
-	EtcdCA     string `arg:"--etcd-ca" help:"PEM CA bundle for etcd TLS server verification"`
+	BinaryPath    string `arg:"--binary-path" help:"path to the binary"`
+	SSHURL        string `arg:"--ssh-url" help:"transport the etcd client connection over SSH to this server"`
+	SSHHostKey    string `arg:"--ssh-hostkey" help:"use this ssh known hosts key when connecting over SSH"`
+	SSHKnownHosts string `arg:"--ssh-known-hosts" help:"known_hosts file for SSH host verification (default: ~/.ssh/known_hosts)"`
+	SSHID         string `arg:"--ssh-id" help:"private key for SSH client auth"`
+	EtcdKey       string `arg:"--etcd-key" help:"private key for etcd TLS client auth"`
+	EtcdCert      string `arg:"--etcd-cert" help:"PEM client certificate chain for etcd TLS client auth"`
+	EtcdCA        string `arg:"--etcd-ca" help:"PEM CA bundle for etcd TLS server verification"`
 
 	Seeds []string `arg:"--seeds,separate,env:MGMT_SEEDS" help:"default etcd client endpoints"`
 

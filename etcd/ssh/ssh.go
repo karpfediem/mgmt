@@ -94,6 +94,10 @@ type World struct {
 	// is specified, then it overrides looking for it in the URL.
 	HostKey string
 
+	// KnownHostsFile selects the file consulted when HostKey is absent or
+	// does not match. An empty path uses the current user's known_hosts.
+	KnownHostsFile string
+
 	// SSHID is the private key path for SSH client auth to URL. If empty,
 	// Connect scans defaultSSHDir for id_* private keys. This will expand
 	// the ~/ and ~user/ style path expansions.
@@ -289,8 +293,10 @@ func (obj *World) hostKeyCallback(hostkey ssh.PublicKey) ssh.HostKeyCallback {
 			obj.init.Logf("did not match known key: %s", ssh.FingerprintSHA256(hostkey))
 		}
 
-		// TODO: consider allowing a user-specified path in the future
-		s := defaultKnownHostsPath // "~/.ssh/known_hosts"
+		s := obj.KnownHostsFile
+		if s == "" {
+			s = defaultKnownHostsPath
+		}
 
 		// expand strings of the form: ~james/.ssh/known_hosts
 		p, err := util.ExpandHome(s)

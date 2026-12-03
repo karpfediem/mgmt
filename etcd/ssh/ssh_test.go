@@ -31,10 +31,52 @@ package ssh
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/purpleidea/mgmt/engine"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 )
+
+func TestSelectedKnownHostsFile(t *testing.T) {
+	publicKey := func() ssh.PublicKey {
+		t.Helper()
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := ssh.NewPublicKey(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	pin, listed := publicKey(), publicKey()
+	file := filepath.Join(t.TempDir(), "known_hosts")
+	if err := os.WriteFile(file, []byte(knownhosts.Line([]string{"gateway.example"}, listed)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	world := &World{KnownHostsFile: file, init: &engine.WorldInit{Logf: t.Logf}}
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 22}
+	verify := world.hostKeyCallback(pin)
+	if err := verify("gateway.example:22", addr, listed); err != nil {
+		t.Fatalf("configured known_hosts key: %v", err)
+	}
+	world.KnownHostsFile = os.DevNull
+	if err := verify("gateway.example:22", addr, listed); err == nil {
+		t.Fatal("accepted a different key with an empty known_hosts file")
+	}
+	if err := verify("gateway.example:22", addr, pin); err != nil {
+		t.Fatalf("explicit host key: %v", err)
+	}
+}
 
 func TestTLSRejectsPlaintextBeforeSSH(t *testing.T) {
 	for _, seeds := range [][]string{

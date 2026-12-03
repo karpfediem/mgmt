@@ -69,6 +69,9 @@ type DeployArgs struct {
 	// is specified, then it overrides looking for it in the URL.
 	SSHHostKey string `arg:"--ssh-hostkey" help:"use this ssh known hosts key when connecting over SSH"`
 
+	// SSHKnownHosts selects the additional host keys trusted for SSH.
+	SSHKnownHosts string `arg:"--ssh-known-hosts" help:"known_hosts file for SSH host verification (default: ~/.ssh/known_hosts)"`
+
 	// SSHID is the private key path for SSH client auth with --ssh-url. If empty,
 	// mgmt scans the default SSH directory for id_* private keys.
 	SSHID string `arg:"--ssh-id" help:"private key for SSH client auth"`
@@ -248,6 +251,7 @@ func (obj *DeployArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error
 		world = &etcdSSH.World{
 			URL:            obj.SSHURL,
 			HostKey:        obj.SSHHostKey,
+			KnownHostsFile: obj.SSHKnownHosts,
 			SSHID:          obj.SSHID,
 			Seeds:          obj.Seeds,
 			TLS:            etcdTLS,
