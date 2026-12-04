@@ -34,7 +34,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -71,8 +74,8 @@ func TestNATSKVValidate(t *testing.T) {
 	}
 }
 
-// Run the watch before the broker starts, retry an unchanged value, and change
-// the key externally. Every write and check goes through a real JetStream store.
+// Start offline, authorize the running resource by reloading broker ACLs,
+// and reconcile external drift. Every read and write uses a real KV bucket.
 func TestNATSKVReconcile(t *testing.T) {
 	server, err := exec.LookPath("nats-server")
 	if err != nil {
@@ -86,19 +89,26 @@ func TestNATSKVReconcile(t *testing.T) {
 	listener.Close()
 
 	url := "nats://" + addr.String()
-	obj := &NATSKVRes{URL: url, Bucket: "OBS", Value: "v1"}
+	obj := &NATSKVRes{URL: url, Bucket: "OBS", Value: "v1", InboxPrefix: "_INBOX.tenant.host"}
 	obj.SetName("host.profile")
 	events := make(chan struct{}, 10)
 	if err := obj.Init(&engine.Init{Event: func(context.Context) error { events <- struct{}{}; return nil }}); err != nil {
 		t.Fatal(err)
 	}
 	watchCtx, stopWatch := context.WithCancel(t.Context())
-	watchDone := make(chan error, 1)
-	go func() { watchDone <- obj.Watch(watchCtx) }()
+	var watchDone chan error
+	startWatch := func() {
+		done := make(chan error, 1)
+		watchDone = done
+		go func() { done <- obj.Watch(watchCtx) }()
+	}
+	startWatch()
 	t.Cleanup(func() {
 		stopWatch()
-		if err := <-watchDone; err != nil {
-			t.Error(err)
+		if watchDone != nil {
+			if err := <-watchDone; err != nil {
+				t.Error(err)
+			}
 		}
 		obj.Cleanup()
 	})
@@ -106,7 +116,34 @@ func TestNATSKVReconcile(t *testing.T) {
 		t.Fatalf("check with broker offline = %v, %v", ok, err)
 	}
 
-	cmd := exec.CommandContext(t.Context(), server, "-a", addr.IP.String(), "-p", fmt.Sprint(addr.Port), "-js", "-sd", t.TempDir())
+	dir := t.TempDir()
+	config := filepath.Join(dir, "server.conf")
+	// The initial account may observe the key and request KV information,
+	// but the broker denies the private inbox needed to receive the answer.
+	writeConfig := func(inboxGranted bool) {
+		t.Helper()
+		subscribe := `"$KV.OBS.host.profile"`
+		if inboxGranted {
+			subscribe += `, "_INBOX.tenant.host.>"`
+		}
+		body := fmt.Sprintf(`host: "127.0.0.1"
+port: %d
+jetstream: {store_dir: %q}
+no_auth_user: device
+authorization: {users: [
+  {user: admin, password: secret}
+  {user: device, permissions: {
+    publish: ["$JS.API.STREAM.INFO.KV_OBS", "$JS.API.DIRECT.GET.KV_OBS.$KV.OBS.host.profile", "$KV.OBS.host.profile"]
+    subscribe: [%s]
+  }}
+]}
+`, addr.Port, filepath.Join(dir, "data"), subscribe)
+		if err := os.WriteFile(config, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConfig(false)
+	cmd := exec.CommandContext(t.Context(), server, "-c", config)
 	cmd.Stderr = t.Output()
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -121,7 +158,7 @@ func TestNATSKVReconcile(t *testing.T) {
 		}
 	}
 	awaitEvent()
-	admin, err := nats.Connect(url)
+	admin, err := nats.Connect(url, nats.UserInfo("admin", "secret"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +170,59 @@ func TestNATSKVReconcile(t *testing.T) {
 	store, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: "OBS"})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// This request installs the client library's reply multiplexer while
+	// that exact inbox is denied. A successful operation after the grant
+	// must be possible with the same resource and its existing client.
+	denied, cancel := context.WithTimeout(t.Context(), time.Second)
+	_, err = obj.CheckApply(denied, false)
+	cancel()
+	if err == nil {
+		t.Fatal("received a reply on the denied inbox")
+	}
+	select {
+	case err := <-watchDone:
+		watchDone = nil
+		if !errors.Is(err, nats.ErrPermissionViolation) {
+			t.Fatalf("watch failed unexpectedly: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("permission denial did not reach Watch")
+	}
+	writeConfig(true)
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh client requesting the same subject proves the new ACL is
+	// active before the engine's Watch retry starts.
+	fresh, err := nats.Connect(url, nats.CustomInboxPrefix(obj.InboxPrefix), nats.UseOldRequestStyle())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	grantCtx, grantCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer grantCancel()
+	for {
+		if _, err := fresh.Request("$JS.API.STREAM.INFO.KV_OBS", nil, 250*time.Millisecond); err == nil {
+			break
+		}
+		if grantCtx.Err() != nil {
+			t.Fatal("broker did not grant the new reply subscription")
+		}
+	}
+	startWatch()
+	recovered, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	for {
+		_, err := obj.CheckApply(recovered, false)
+		if err == nil {
+			break
+		}
+		select {
+		case <-recovered.Done():
+			t.Fatalf("original resource could not read after permission grant: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	check := func(apply, want bool) {
 		t.Helper()

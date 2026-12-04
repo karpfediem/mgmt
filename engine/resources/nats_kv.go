@@ -87,6 +87,8 @@ type NATSKVRes struct {
 	conn     *nats.Conn
 	changed  chan struct{}
 	asyncErr chan error
+
+	restoreSubscriptions bool // owned by Watch
 }
 
 // Default retries failed operations with a delay while other vertices continue.
@@ -137,6 +139,7 @@ func (obj *NATSKVRes) Init(init *engine.Init) error {
 	}
 	obj.changed = make(chan struct{}, 1)
 	obj.asyncErr = make(chan error, 1)
+	obj.restoreSubscriptions = false
 	opts := nats.GetDefaultOptions()
 	opts.Url = obj.URL
 	opts.RetryOnFailedConnect = true
@@ -210,6 +213,15 @@ func (obj *NATSKVRes) Watch(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if obj.restoreSubscriptions {
+		// nats.go shares one reply subscription across requests. If the
+		// broker denied it, an ACL reload alone does not recreate it.
+		// Rebind on the engine's next Watch attempt, after its retry delay.
+		if err := conn.ForceReconnect(); err != nil {
+			return err
+		}
+		obj.restoreSubscriptions = false
+	}
 	sub, err := conn.Subscribe("$KV."+obj.Bucket+"."+obj.Name(), func(*nats.Msg) { obj.wake() })
 	if err != nil {
 		return err
@@ -221,6 +233,7 @@ func (obj *NATSKVRes) Watch(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case err := <-obj.asyncErr:
+			obj.restoreSubscriptions = errors.Is(err, nats.ErrPermissionViolation)
 			return err
 		case <-obj.changed:
 			if conn.IsConnected() {
