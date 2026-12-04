@@ -142,7 +142,7 @@ func (obj *ProfileOutputFunc) Stream(ctx context.Context) error {
 			events, failures = active.watcher.Events, active.watcher.Errors
 			continue
 		case event := <-events:
-			if !active.entries[event.Name] || event.Op&(fsnotify.Create|fsnotify.Remove|fsnotify.Rename) == 0 {
+			if !active.entries[event.Name] || event.Op&(fsnotify.Create|fsnotify.Remove|fsnotify.Rename|fsnotify.Chmod) == 0 {
 				continue
 			}
 		case err := <-failures:
@@ -183,6 +183,12 @@ func (w *profileWatch) read(path string) (string, error) {
 			continue
 		}
 		name := filepath.Join(dir, part)
+		if dir == store {
+			if len(parts) != 0 || !nix.IsOutputPath(name) {
+				return "", nil
+			}
+			return w.storeOutput(name)
+		}
 		if err := w.watcher.Add(dir); err != nil {
 			if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
 				return "", nil // An already watched parent changed.
@@ -196,12 +202,6 @@ func (w *profileWatch) read(path string) (string, error) {
 		}
 		if err != nil {
 			return "", err
-		}
-		if dir == store {
-			if len(parts) == 0 && nix.IsOutputPath(name) {
-				return name, nil
-			}
-			return "", nil // A profile selects a store root.
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			hops++
@@ -227,4 +227,37 @@ func (w *profileWatch) read(path string) (string, error) {
 		dir = name
 	}
 	return "", nil
+}
+
+// storeOutput watches the selected object itself when possible. A watch on
+// the store directory would deliver every unrelated build to every profile.
+// A missing entry or symlink needs the parent watch: fsnotify follows links.
+func (w *profileWatch) storeOutput(path string) (string, error) {
+	w.entries[path] = true
+	before, err := os.Lstat(path)
+	if err == nil && before.Mode()&os.ModeSymlink == 0 {
+		if err := w.watcher.Add(path); err == nil {
+			after, err := os.Lstat(path)
+			if err == nil && os.SameFile(before, after) {
+				return path, nil
+			}
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+	// The entry could have changed between lstat and add. Arm the parent
+	// before inspecting it again, including when a dangling target appears.
+	if err := w.watcher.Add(filepath.Dir(path)); err != nil {
+		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+			return "", nil // Its parent was already watched.
+		}
+		return "", err
+	}
+	if _, err := os.Lstat(path); err != nil {
+		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+			return "", nil
+		}
+		return "", err
+	}
+	return path, nil
 }

@@ -33,10 +33,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/purpleidea/mgmt/lang/interfaces"
 	"github.com/purpleidea/mgmt/lang/types"
 )
@@ -137,4 +139,37 @@ func TestProfileOutput(t *testing.T) {
 	}
 	changed()
 	sample(other, "") // Dangling store output.
+}
+
+func TestStoreOutputWatch(t *testing.T) {
+	store := t.TempDir()
+	path := filepath.Join(store, strings.Repeat("a", 32)+"-one")
+	check := func(target, expectedParent string) {
+		t.Helper()
+		watcher, err := fsnotify.NewWatcher()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer watcher.Close()
+		w := &profileWatch{watcher: watcher, entries: make(map[string]bool)}
+		got, err := w.storeOutput(path)
+		if err != nil || got != target {
+			t.Fatalf("got %q, %v; want %q", got, err, target)
+		}
+		if dirs := watcher.WatchList(); !slices.Equal(dirs, []string{expectedParent}) {
+			t.Fatalf("watching %v, want only %q", dirs, expectedParent)
+		}
+	}
+	check("", store)
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check(path, path)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other", path); err != nil {
+		t.Fatal(err)
+	}
+	check(path, store)
 }
