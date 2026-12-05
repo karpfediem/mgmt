@@ -2496,6 +2496,63 @@ func TestLexParse0(t *testing.T) {
 	}
 }
 
+func TestLexerArbitrationAndRestart(t *testing.T) {
+	// The second '<' starts a possible <|> match, but must fall back to
+	// '<' and leave the unmatched '|' for the next token.
+	const code = "for forkv forkv9===>if=if2\n\"é\"<|><|in"
+	want := []struct {
+		kind     int
+		text     string
+		row, col int
+	}{
+		{FOR, "for", 0, 0},
+		{FORKV, "forkv", 0, 4},
+		{IDENTIFIER, "forkv9", 0, 10},
+		{EQ, "==", 0, 16},
+		{ROCKET, "=>", 0, 18},
+		{IF, "if", 0, 20},
+		{EQUALS, "=", 0, 22},
+		{IDENTIFIER, "if2", 0, 23},
+		{NEWLINE, "\n", 0, 26},
+		{STRING, `"é"`, 1, 0},
+		{EXCEPT, "<|>", 1, 3},
+		{LT, "<", 1, 6},
+		{ERROR, "|", 1, 7},
+		{IN, "in", 1, 8}, // no trailing newline
+	}
+
+	lp := &lexParseAST{}
+	lexer := NewLexerWithInit(strings.NewReader(code), func(y *Lexer) { y.parseResult = lp })
+	var lval yySymType
+	got := -1
+	defer func() {
+		if got != 0 { // an assertion failed before EOF
+			lexer.Stop()
+			for lexer.Lex(&lval) != 0 {
+			}
+		}
+	}()
+
+	for i, w := range want {
+		got = lexer.Lex(&lval)
+		if got != w.kind {
+			t.Fatalf("token %d: got kind %d, want %d (%q)", i, got, w.kind, w.text)
+		}
+		if text := lexer.Text(); text != w.text || lval.row != w.row || lval.col != w.col {
+			t.Fatalf("token %d: got %q at %d:%d, want %q at %d:%d", i, text, lval.row, lval.col, w.text, w.row, w.col)
+		}
+		if w.kind == ERROR {
+			wantErr := LexParseErr{Err: ErrLexerUnrecognized, Str: w.text, Row: w.row, Col: w.col}
+			if err, ok := lp.lexerErr.(*LexParseErr); !ok || *err != wantErr {
+				t.Fatalf("token %d: got lexer error %+v, want %+v", i, lp.lexerErr, wantErr)
+			}
+		}
+	}
+	if got = lexer.Lex(&lval); got != 0 {
+		t.Fatalf("got token %d (%q) after the final keyword, want EOF", got, lexer.Text())
+	}
+}
+
 func TestLexParse1(t *testing.T) {
 	code := `
 	$a = 42

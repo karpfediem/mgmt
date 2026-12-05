@@ -37,12 +37,19 @@ build: parser/lexer.nn.go parser/y.go interpolate/parse.generated.go
 clean:
 	@rm -f parser/lexer.nn.go parser/y.go parser/y.output interpolate/parse.generated.go || true
 
-parser/lexer.nn.go: parser/lexer.nex
+parser/lexer.nn.go: parser/lexer.nex parser/lexer-state-reuse.patch
 	@echo "Generating: lexer..."
-	nex -e -o $@ $<
-	sed -i $$'/^import (/ {N;N;N;N;/^import (\\n\t"bufio"\\n\t"io"\\n\t"strings"\\n)/d;}' $@ # get rid of the duplicate imports
-	gofmt -s -w $@
-	@ROOT="$$( cd "$$( dirname "$${BASH_SOURCE[0]}" )" && cd .. && pwd )" && $$ROOT/misc/header.sh '$@'
+	# Stage the output so a failed generation cannot publish an unpatched lexer.
+	set -e; \
+	tmpdir=$$(mktemp -d "$@.XXXXXX"); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	out="$$tmpdir/$(@F)"; \
+	nex -e -o "$$out" "$<"; \
+	sed -i $$'/^import (/ {N;N;N;N;/^import (\\n\t"bufio"\\n\t"io"\\n\t"strings"\\n)/d;}' "$$out"; \
+	gofmt -s -w "$$out"; \
+	patch -f -F 0 "$$out" < parser/lexer-state-reuse.patch; \
+	../misc/header.sh "$$out"; \
+	mv "$$out" "$@"
 
 parser/y.go: parser/parser.y
 	@echo "Generating: parser..."

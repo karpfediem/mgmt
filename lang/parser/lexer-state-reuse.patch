@@ -1,0 +1,34 @@
+--- parser/lexer.nn.go
++++ parser/lexer.nn.go
+@@ -61,7 +61,7 @@
+ 			}
+ 			return false
+ 		}
+-		var state [][2]int
++		state := make([][2]int, 0, len(family))
+ 		for i := 0; i < len(family); i++ {
+ 			mark := make([]bool, len(family[i].startf))
+ 			// Every DFA starts at state 0.
+@@ -95,7 +95,8 @@
+ 			if !atEOF {
+ 				r := buf[n]
+ 				n++
+-				var nextState [][2]int
++				// Appending survivors never overwrites an unread state.
++				nextState := state[:0]
+ 				for _, x := range state {
+ 					x[1] = family[x[0]].f[x[1]](r)
+ 					if -1 == x[1] {
+@@ -121,10 +122,10 @@
+ 						}
+ 					}
+ 				}
+-				state = nil
++				state = state[:0]
+ 			}
+ 
+-			if state == nil {
++			if len(state) == 0 {
+ 				lcUpdate := func(r rune) {
+ 					if r == '\n' {
+ 						line++
