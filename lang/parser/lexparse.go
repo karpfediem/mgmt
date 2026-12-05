@@ -96,8 +96,9 @@ type lexParseAST struct {
 	// comments are collected by the lexer in order of appearance.
 	comments []*interfaces.Comment
 
-	tokens *tokenCollector
-	holes  []TokenSpan
+	tokens     *tokenCollector
+	holes      []TokenSpan
+	completion *completionCapture
 
 	// The first syntax error ends an ordinary parse. Remember the same
 	// error in editor mode, where yacc resumes at a statement boundary.

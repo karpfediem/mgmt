@@ -50,10 +50,10 @@ func (obj *LSPArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error) {
 		return true, fmt.Errorf("the lang frontend is not available")
 	}
 	server, ok := fn().(interface {
-		ServeLSP(context.Context, io.Reader, io.Writer) error
+		ServeLSP(context.Context, string, io.Reader, io.Writer) error
 	})
 	if !ok {
 		return true, fmt.Errorf("the lang frontend does not provide a language server")
 	}
-	return true, server.ServeLSP(ctx, os.Stdin, os.Stdout)
+	return true, server.ServeLSP(ctx, data.Version, os.Stdin, os.Stdout)
 }

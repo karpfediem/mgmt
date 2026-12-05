@@ -81,6 +81,7 @@ type Result struct {
 type occurrence struct {
 	start, end int
 	reference  Reference
+	ambiguous  bool
 }
 
 type declaration struct {
@@ -91,12 +92,17 @@ type declaration struct {
 // Lookup returns the variable, call, or include use at the given byte offset.
 // Its declaration and type can be unavailable independently of each other.
 func (r *Result) Lookup(path string, byteOffset int) (Reference, bool) {
-	uses := r.uses[filepath.Clean(path)]
+	use, found := r.useAt(filepath.Clean(path), byteOffset)
+	return use.reference, found
+}
+
+func (r *Result) useAt(path string, byteOffset int) (occurrence, bool) {
+	uses := r.uses[path]
 	i := sort.Search(len(uses), func(i int) bool { return uses[i].start > byteOffset }) - 1
 	if i < 0 || byteOffset >= uses[i].end {
-		return Reference{}, false
+		return occurrence{}, false
 	}
-	return uses[i].reference, true
+	return uses[i], true
 }
 
 // References returns the written uses of the unique source declaration at a
@@ -115,16 +121,8 @@ func (r *Result) References(path string, byteOffset int, includeDeclaration bool
 // A zero span with found=true denotes a known use without a unique source
 // declaration; found=false means no indexed occurrence at the offset.
 func (r *Result) ReferenceTarget(path string, byteOffset int) (Span, bool) {
-	if use, ok := r.Lookup(path, byteOffset); ok {
-		return use.Declaration, true
-	}
-	path = filepath.Clean(path)
-	for span, start := range r.declarations {
-		if span.Path == path && start <= byteOffset && byteOffset < span.End {
-			return span, true
-		}
-	}
-	return Span{}, false
+	_, target, found := r.BindingAt(path, byteOffset)
+	return target, found
 }
 
 // ReferencesTo iterates over uses of a specific written declaration in
@@ -221,10 +219,10 @@ func Analyze(ctx context.Context, entry string, files map[string]string) (*Resul
 	if _, ok := sources[entry]; !ok {
 		return nil, fmt.Errorf("entry %q is not in the source snapshot", entry)
 	}
-	return analyze(ctx, entry, fs, sources, "/"+interfaces.ModuleDirectory, nil, time.Time{})
+	return analyze(ctx, entry, fs, sources, "/"+interfaces.ModuleDirectory, nil, time.Time{}, false)
 }
 
-func analyze(ctx context.Context, entry string, fs engine.Fs, sources map[string]*source, modules string, timings *Timings, started time.Time) (*Result, error) {
+func analyze(ctx context.Context, entry string, fs engine.Fs, sources map[string]*source, modules string, timings *Timings, started time.Time, bindingsOnly bool) (*Result, error) {
 	input, err := inputs.ParseInput(entry, fs)
 	if timings != nil {
 		timings.Input = time.Since(started)
@@ -289,6 +287,9 @@ func analyze(ctx context.Context, entry string, fs engine.Fs, sources map[string
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if bindingsOnly {
+		return trace.result(nil), nil
 	}
 
 	unifyStarted := timings.start()
@@ -441,14 +442,20 @@ func (t *bindingTrace) start(location *interfaces.Textarea) (*source, string, in
 }
 
 func (t *bindingTrace) result(solution *unification.InvariantSolution) *Result {
-	groups := make(map[Span]Reference)
+	type useGroup struct {
+		reference Reference
+		ambiguous bool
+	}
+	groups := make(map[Span]useGroup)
 	for _, binding := range t.bindings {
 		span := binding.span
 		declaration := t.declarations[binding.target].span
-		if existing, seen := groups[span]; seen && existing.Declaration != declaration {
-			declaration = Span{}
+		group, seen := groups[span]
+		if !seen {
+			groups[span] = useGroup{reference: Reference{Declaration: declaration}}
+		} else if !group.ambiguous && group.reference.Declaration != declaration {
+			groups[span] = useGroup{ambiguous: true}
 		}
-		groups[span] = Reference{Declaration: declaration}
 	}
 	if solution != nil {
 		// Prototypes that were scoped but never instantiated have no solver
@@ -473,9 +480,9 @@ func (t *bindingTrace) result(solution *unification.InvariantSolution) *Result {
 			checked[span] = typ
 		}
 		for span, typ := range checked {
-			ref := groups[span]
-			ref.Type = typ
-			groups[span] = ref
+			group := groups[span]
+			group.reference.Type = typ
+			groups[span] = group
 		}
 	}
 
@@ -494,8 +501,8 @@ func (t *bindingTrace) result(solution *unification.InvariantSolution) *Result {
 			result.declarations[decl.span] = decl.tokenStart
 		}
 	}
-	for span, ref := range groups {
-		result.uses[span.Path] = append(result.uses[span.Path], occurrence{span.Start, span.End, ref})
+	for span, group := range groups {
+		result.uses[span.Path] = append(result.uses[span.Path], occurrence{span.Start, span.End, group.reference, group.ambiguous})
 	}
 	for _, uses := range result.uses {
 		sort.Slice(uses, func(i, j int) bool { return uses[i].start < uses[j].start })

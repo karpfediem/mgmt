@@ -103,8 +103,8 @@ func (obj *GAPI) Formatter() *format.Formatter {
 
 // ServeLSP runs the mcl language server on the given streams. The CLI calls
 // this through the lang frontend registry to avoid importing the parser.
-func (obj *GAPI) ServeLSP(ctx context.Context, in io.Reader, out io.Writer) error {
-	return lsp.Serve(ctx, in, out)
+func (obj *GAPI) ServeLSP(ctx context.Context, version string, in io.Reader, out io.Writer) error {
+	return lsp.Serve(ctx, version, in, out)
 }
 
 // Cli takes an *Info struct, and returns our deploy if activated, and if there

@@ -129,7 +129,7 @@ func ScopeProgram(program interfaces.Stmt, data *interfaces.Data, hostname strin
 	if err != nil {
 		return nil, errwrap.Wrapf(err, "could not interpolate AST")
 	}
-	scope, err := initialScope(hostname)
+	scope, err := InitialScope(hostname)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +142,9 @@ func ScopeProgram(program interfaces.Stmt, data *interfaces.Data, hostname strin
 	return expanded, nil
 }
 
-func initialScope(hostname string) (*interfaces.Scope, error) {
+// InitialScope constructs the compiler's built-in bindings before user code
+// or imports add their own names.
+func InitialScope(hostname string) (*interfaces.Scope, error) {
 	variables := map[string]interfaces.Expr{
 		"purpleidea": &ast.ExprStr{V: "hello world!"},
 		"hostname":   &ast.ExprStr{V: hostname},
@@ -265,7 +267,7 @@ func (obj *Lang) Init(ctx context.Context) error {
 	obj.Logf("interpolating took: %s", time.Since(timing))
 	obj.ast = iast
 
-	scope, err := initialScope(obj.Hostname)
+	scope, err := InitialScope(obj.Hostname)
 	if err != nil {
 		return err
 	}

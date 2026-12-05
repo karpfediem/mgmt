@@ -66,7 +66,7 @@ func TestServeLifecycle(t *testing.T) {
 		fmt.Fprintf(&in, "Content-Length: %d\r\n\r\n%s", len(body), body)
 	}
 	in.WriteString("unread after exit")
-	if err := Serve(context.Background(), &in, &out); err != nil {
+	if err := Serve(context.Background(), "test-build", &in, &out); err != nil {
 		t.Fatal(err)
 	}
 
@@ -78,24 +78,30 @@ func TestServeLifecycle(t *testing.T) {
 
 	var init struct {
 		Capabilities struct {
-			PositionEncoding       string          `json:"positionEncoding"`
-			DefinitionProvider     bool            `json:"definitionProvider"`
-			ReferencesProvider     bool            `json:"referencesProvider"`
-			HoverProvider          bool            `json:"hoverProvider"`
-			SemanticTokensProvider json.RawMessage `json:"semanticTokensProvider"`
+			PositionEncoding       string             `json:"positionEncoding"`
+			DefinitionProvider     bool               `json:"definitionProvider"`
+			ReferencesProvider     bool               `json:"referencesProvider"`
+			HoverProvider          bool               `json:"hoverProvider"`
+			SemanticTokensProvider json.RawMessage    `json:"semanticTokensProvider"`
+			CompletionProvider     *completionOptions `json:"completionProvider"`
+			DocumentFormatting     bool               `json:"documentFormattingProvider"`
+			RenameProvider         *renameOptions     `json:"renameProvider"`
 			TextDocumentSync       struct {
 				OpenClose bool `json:"openClose"`
 				Change    int  `json:"change"`
 			} `json:"textDocumentSync"`
 		} `json:"capabilities"`
 		ServerInfo struct {
-			Name string `json:"name"`
+			Name    string `json:"name"`
+			Version string `json:"version"`
 		} `json:"serverInfo"`
 	}
 	if err := json.Unmarshal(replies[1].Result, &init); err != nil {
 		t.Fatalf("initialize result: %v", err)
 	}
-	if string(replies[1].ID) != `"setup"` || init.ServerInfo.Name != "mgmt" || init.Capabilities.PositionEncoding != "utf-16" ||
+	if string(replies[1].ID) != `"setup"` || init.ServerInfo.Name != "mgmt" || init.ServerInfo.Version != "test-build" ||
+		init.Capabilities.PositionEncoding != "utf-16" || init.Capabilities.CompletionProvider == nil ||
+		!init.Capabilities.DocumentFormatting || init.Capabilities.RenameProvider == nil || !init.Capabilities.RenameProvider.PrepareProvider ||
 		!init.Capabilities.TextDocumentSync.OpenClose || init.Capabilities.TextDocumentSync.Change != 1 ||
 		!init.Capabilities.DefinitionProvider || !init.Capabilities.ReferencesProvider || !init.Capabilities.HoverProvider ||
 		init.Capabilities.SemanticTokensProvider != nil {
@@ -362,7 +368,7 @@ func serveReferenceSessionWithParams(t *testing.T, params string, messages ...st
 	for _, body := range messages {
 		fmt.Fprintf(&in, "Content-Length: %d\r\n\r\n%s", len(body), body)
 	}
-	if err := Serve(context.Background(), &in, &out); err != nil {
+	if err := Serve(context.Background(), "", &in, &out); err != nil {
 		t.Fatal(err)
 	}
 	replies := make(map[string]testReply)
@@ -425,7 +431,7 @@ func TestServeRejectsMalformedMessages(t *testing.T) {
 	} {
 		fmt.Fprintf(&in, "content-length: %d\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n%s", len(body), body)
 	}
-	if err := Serve(context.Background(), &in, &out); err != nil {
+	if err := Serve(context.Background(), "", &in, &out); err != nil {
 		t.Fatal(err)
 	}
 	replies := testReplies(t, &out)
@@ -461,7 +467,7 @@ func TestServeRejectsBrokenTransport(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var out bytes.Buffer
-			err := Serve(context.Background(), strings.NewReader(tt.input), &out)
+			err := Serve(context.Background(), "", strings.NewReader(tt.input), &out)
 			if err == nil || !strings.Contains(err.Error(), tt.want) || (tt.trunc && !errors.Is(err, io.ErrUnexpectedEOF)) {
 				t.Fatalf("got %v, want %q (truncated: %t)", err, tt.want, tt.trunc)
 			}
@@ -476,7 +482,7 @@ func TestServeExitWithoutShutdown(t *testing.T) {
 	body := `{"jsonrpc":"2.0","method":"exit"}`
 	in := strings.NewReader(fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(body), body))
 	var out bytes.Buffer
-	if err := Serve(context.Background(), in, &out); err == nil || out.Len() != 0 {
+	if err := Serve(context.Background(), "", in, &out); err == nil || out.Len() != 0 {
 		t.Fatalf("exit without shutdown should return an error without a response, got %v and %q", err, out.String())
 	}
 }

@@ -42,6 +42,7 @@ type TokenSpan struct {
 	Modifiers  []string
 
 	row, col int // Nex rune coordinates, shared with the parser's semantic values.
+	terminal int
 }
 
 type tokenCollector struct {
@@ -99,7 +100,7 @@ func (c *tokenCollector) record(terminal, row, col int, matched string) {
 
 	c.spans = append(c.spans, TokenSpan{
 		Start: start, End: end, Type: lexicalTokenType(terminal),
-		row: row, col: col,
+		row: row, col: col, terminal: terminal,
 	})
 }
 

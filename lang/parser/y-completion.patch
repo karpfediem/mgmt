@@ -1,0 +1,20 @@
+--- parser/y.go
++++ parser/y.go
+@@ -1001,7 +1001,7 @@
+ 		goto yydefault /* simple state */
+ 	}
+ 	if yyrcvr.char < 0 {
+-		yyrcvr.char, yytoken = yylex1(yylex, &yyrcvr.lval)
++		yyrcvr.char, yytoken = completionLookahead(yylex, &yyrcvr.lval, yyS[:yyp+1])
+ 	}
+ 	yyn += yytoken
+ 	if yyn < 0 || yyn >= yyLast {
+@@ -1024,7 +1024,7 @@
+ 	yyn = int(yyDef[yystate])
+ 	if yyn == -2 {
+ 		if yyrcvr.char < 0 {
+-			yyrcvr.char, yytoken = yylex1(yylex, &yyrcvr.lval)
++			yyrcvr.char, yytoken = completionLookahead(yylex, &yyrcvr.lval, yyS[:yyp+1])
+ 		}
+ 
+ 		/* look through exception table */

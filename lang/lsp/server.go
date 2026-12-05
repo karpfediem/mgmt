@@ -27,7 +27,7 @@
 // additional permission if he deems it necessary to achieve the goals of this
 // additional permission.
 
-// Package lsp serves editor diagnostics, navigation, and semantic tokens for MCL.
+// Package lsp serves MCL editor requests using the compiler and open documents.
 package lsp
 
 import (
@@ -75,6 +75,19 @@ type syncOptions struct {
 	Change    int  `json:"change"`
 }
 
+type textEdit struct {
+	Range   sourceRange `json:"range"`
+	NewText string      `json:"newText"`
+}
+
+type completionOptions struct {
+	TriggerCharacters []string `json:"triggerCharacters"`
+}
+
+type renameOptions struct {
+	PrepareProvider bool `json:"prepareProvider"`
+}
+
 type capabilities struct {
 	PositionEncoding       string                 `json:"positionEncoding"`
 	TextDocumentSync       syncOptions            `json:"textDocumentSync"`
@@ -82,6 +95,9 @@ type capabilities struct {
 	HoverProvider          bool                   `json:"hoverProvider"`
 	ReferencesProvider     bool                   `json:"referencesProvider"`
 	SemanticTokensProvider *semanticTokensOptions `json:"semanticTokensProvider,omitempty"`
+	CompletionProvider     completionOptions      `json:"completionProvider"`
+	DocumentFormatting     bool                   `json:"documentFormattingProvider"`
+	RenameProvider         renameOptions          `json:"renameProvider"`
 }
 
 type serverInfo struct {
@@ -95,6 +111,11 @@ type initializeParams struct {
 	} `json:"workspaceFolders"`
 	RootURI      string `json:"rootUri"`
 	Capabilities struct {
+		Workspace struct {
+			WorkspaceEdit struct {
+				DocumentChanges bool `json:"documentChanges"`
+			} `json:"workspaceEdit"`
+		} `json:"workspace"`
 		TextDocument struct {
 			SemanticTokens *semanticTokensClientCapabilities `json:"semanticTokens"`
 		} `json:"textDocument"`
@@ -128,21 +149,26 @@ const (
 )
 
 type server struct {
-	out            io.Writer
-	state          sessionState
-	documents      map[string]openDocument
-	references     *referenceSnapshot
-	roots          []string
-	workspace      workspaceIndex
-	semanticTokens *semanticTokensOptions
+	out                   io.Writer
+	version               string
+	state                 sessionState
+	documents             map[string]openDocument
+	references            *referenceSnapshot
+	roots                 []string
+	workspace             workspaceIndex
+	semanticTokens        *semanticTokensOptions
+	renameDocumentChanges bool
 }
 
 // Serve runs a single LSP session on in and out. It writes only framed JSON-RPC
 // messages to out, and returns nil on end of input or exit after shutdown. The
 // caller retains ownership of both streams. Cancellation is checked between
 // messages; the caller must unblock any pending I/O to interrupt it promptly.
-func Serve(ctx context.Context, in io.Reader, out io.Writer) error {
-	s := server{out: out, documents: make(map[string]openDocument)}
+func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) error {
+	if version == "" {
+		version = buildVersion()
+	}
+	s := server{out: out, version: version, documents: make(map[string]openDocument)}
 	reader := bufio.NewReaderSize(in, maxHeaderBytes)
 	for ctx.Err() == nil {
 		body, err := readFrame(reader)
@@ -223,6 +249,7 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 			return s.fail(id, codeInvalidParams, "Invalid params")
 		}
 		s.semanticTokens = negotiateSemanticTokens(p.Capabilities.TextDocument.SemanticTokens)
+		s.renameDocumentChanges = p.Capabilities.Workspace.WorkspaceEdit.DocumentChanges
 		result := struct {
 			Capabilities capabilities `json:"capabilities"`
 			ServerInfo   serverInfo   `json:"serverInfo"`
@@ -236,8 +263,11 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 				HoverProvider:          true,
 				ReferencesProvider:     true,
 				SemanticTokensProvider: s.semanticTokens,
+				CompletionProvider:     completionOptions{TriggerCharacters: []string{"$", ".", `"`}},
+				DocumentFormatting:     true,
+				RenameProvider:         renameOptions{PrepareProvider: true},
 			},
-			ServerInfo: serverInfo{Name: "mgmt", Version: buildVersion()},
+			ServerInfo: serverInfo{Name: "mgmt", Version: s.version},
 		}
 		s.roots = p.workspaceRoots()
 		s.state = initialized
@@ -255,6 +285,15 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 
 	case "textDocument/semanticTokens/full":
 		return s.semanticTokensRequest(id, params)
+
+	case "textDocument/completion":
+		return s.completionRequest(ctx, id, params)
+
+	case "textDocument/formatting":
+		return s.formattingRequest(ctx, id, params)
+
+	case "textDocument/prepareRename", "textDocument/rename":
+		return s.renameRequest(ctx, method, id, params)
 
 	default:
 		return s.fail(id, codeMethodNotFound, "Method not found")

@@ -77,7 +77,7 @@ func AnalyzeWorkspace(ctx context.Context, root, entry string, overlays map[stri
 		return nil, err
 	}
 	defer workspace.root.Close()
-	return workspace.analyze(ctx, entry, timings, started)
+	return workspace.analyze(ctx, entry, timings, started, false)
 }
 
 // WorkspaceSnapshot is an immutable view of local compiler inputs. A compiler
@@ -107,6 +107,16 @@ func NewWorkspaceSnapshot(root string, files map[string]string, blocked map[stri
 // Analyze runs the regular compiler on one entry and its imports in this
 // snapshot. As with AnalyzeWorkspace, type errors can leave usable bindings.
 func (s *WorkspaceSnapshot) Analyze(ctx context.Context, entry string, timings *Timings) (*Result, error) {
+	return s.analyze(ctx, entry, timings, false)
+}
+
+// Bindings runs the static compiler through scoping, without type inference.
+// It returns no result if the entry or its imports could not be scoped.
+func (s *WorkspaceSnapshot) Bindings(ctx context.Context, entry string) (*Result, error) {
+	return s.analyze(ctx, entry, nil, true)
+}
+
+func (s *WorkspaceSnapshot) analyze(ctx context.Context, entry string, timings *Timings, bindingsOnly bool) (*Result, error) {
 	started := timings.start()
 	if timings != nil {
 		*timings = Timings{}
@@ -124,12 +134,12 @@ func (s *WorkspaceSnapshot) Analyze(ctx context.Context, entry string, timings *
 		dirs:     s.dirs,
 		sources:  make(map[string]*source),
 	}
-	return workspace.analyze(ctx, entry, timings, started)
+	return workspace.analyze(ctx, entry, timings, started, bindingsOnly)
 }
 
-func (w *workspaceFS) analyze(ctx context.Context, entry string, timings *Timings, started time.Time) (*Result, error) {
+func (w *workspaceFS) analyze(ctx context.Context, entry string, timings *Timings, started time.Time, bindingsOnly bool) (*Result, error) {
 	modules := filepath.Join(w.rootPath, interfaces.ModuleDirectory) + string(filepath.Separator)
-	return analyze(ctx, entry, util.NewIOFs(w), w.sources, modules, timings, started)
+	return analyze(ctx, entry, util.NewIOFs(w), w.sources, modules, timings, started, bindingsOnly)
 }
 
 // workspaceFS adapts compiler paths (through util.NewIOFs) to one open root.

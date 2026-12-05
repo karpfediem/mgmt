@@ -1,0 +1,464 @@
+// Mgmt
+// Copyright (C) James Shubin and the project contributors
+// Written by James Shubin <james@shubin.ca> and the project contributors
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+//
+// Additional permission under GNU GPL version 3 section 7
+//
+// If you modify this program, or any covered work, by linking or combining it
+// with embedded mcl code and modules (and that the embedded mcl code and
+// modules which link with this program, contain a copy of their source code in
+// the authoritative form) containing parts covered by the terms of any other
+// license, the licensors of this program grant you additional permission to
+// convey the resulting work. Furthermore, the licensors of this program grant
+// the original author, James Shubin, additional permission to update this
+// additional permission if he deems it necessary to achieve the goals of this
+// additional permission.
+
+package parser
+
+import (
+	"io"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/purpleidea/mgmt/lang/ast"
+	"github.com/purpleidea/mgmt/lang/interfaces"
+)
+
+// CompletionContext describes an editor slot in the native grammar. Start
+// and End are the bytes to replace; qualifiers and sigils that are already
+// present are outside that range. Scopes are ordered innermost first.
+type CompletionContext struct {
+	Start, End      int
+	Prefix          string
+	Words           []string
+	Qualifier       string
+	Variables       bool
+	HasDollar       bool
+	Functions       bool
+	Classes         bool
+	Import          bool
+	ImportQuoted    bool
+	ImportUnclosed  bool
+	ResourceKind    bool
+	CapitalizedKind bool
+	FieldKind       string
+	UsedFields      map[string]bool
+	Scopes          []CompletionScope
+}
+
+// CompletionScope holds written declarations, including declarations whose
+// bodies have not been scoped or type checked yet.
+type CompletionScope struct {
+	Program *ast.StmtProg
+	Args    []*interfaces.Arg
+}
+
+type completionCapture struct {
+	offset      int
+	stack, tail []yySymType
+	anchor      int // index of first token excluded from the prefix
+	start, end  int
+	quoted      bool
+	unclosed    bool
+}
+
+// CompletionAt uses the compiler's lexer and yacc states, including editor
+// statement recovery. The lookahead is captured before consuming the token
+// being edited, so incomplete identifiers do not change the expected grammar.
+func CompletionAt(source string, offset int) CompletionContext {
+	if offset < 0 || offset > len(source) {
+		return CompletionContext{}
+	}
+	capture := &completionCapture{offset: offset, start: offset, end: offset}
+	lp := &lexParseAST{tokens: &tokenCollector{source: source}, completion: capture}
+	var input io.Reader = strings.NewReader(source)
+	if !strings.HasSuffix(source, "\n") {
+		input = io.MultiReader(input, strings.NewReader("\n"))
+	}
+	_ = runLexParse(input, lp)
+	for _, token := range lp.tokens.spans {
+		if token.Start >= offset {
+			break
+		}
+		if token.terminal == COMMENT && offset <= token.End {
+			return CompletionContext{}
+		}
+	}
+	c := CompletionContext{Start: capture.start, End: capture.end, Prefix: source[capture.start:offset]}
+	stack := completionStack(capture.stack)
+	if len(stack) == 0 {
+		return c
+	}
+	before := lp.tokens.spans[:capture.anchor]
+	if capture.quoted {
+		c.Import = lastTerminal(before) == IMPORT_IDENTIFIER && stack.accepts(STRING)
+		c.ImportQuoted = c.Import
+		c.ImportUnclosed = c.Import && capture.unclosed
+		return c
+	}
+	if lastTerminal(before) == IMPORT_IDENTIFIER && stack.accepts(STRING) {
+		c.Import = true
+		return c
+	}
+
+	c.Qualifier, before = completionQualifier(source, before, DOT)
+	c.HasDollar = lastTerminal(before) == DOLLAR
+	if !c.HasDollar {
+		c.Classes = lastTerminal(before) == INCLUDE_IDENTIFIER && stack.accepts(IDENTIFIER)
+		// Calls accept qualified identifiers; a declaration with the same
+		// "identifier ( ... )" token shape does not.
+		c.Functions = !c.Classes && stack.accepts(IDENTIFIER, DOT, IDENTIFIER, OPEN_PAREN, CLOSE_PAREN)
+	}
+	if c.HasDollar {
+		if c.Qualifier == "" {
+			c.Variables = stack.accepts(IDENTIFIER, DOT, IDENTIFIER)
+		} else {
+			c.Variables = stack.accepts(IDENTIFIER)
+		}
+	} else if c.Qualifier == "" {
+		c.Variables = stack.accepts(DOLLAR, IDENTIFIER, DOT, IDENTIFIER)
+		for _, word := range completionWords {
+			if stack.accepts(word.terminal) {
+				c.Words = append(c.Words, word.text)
+			}
+		}
+		if lastTerminal(before) == AS_IDENTIFIER && stack.accepts(MULTIPLY) {
+			c.Words = append(c.Words, interfaces.BareSymbol)
+		}
+		if c.ResourceKind = stack.accepts(IDENTIFIER, STRING, OPEN_CURLY); c.ResourceKind {
+			c.Qualifier, _ = completionQualifier(source, before, COLON)
+		}
+		if stack.accepts(CAPITALIZED_IDENTIFIER, OPEN_BRACK) &&
+			(!c.ResourceKind || c.Prefix != "" && c.Prefix[0] >= 'A' && c.Prefix[0] <= 'Z') {
+			c.ResourceKind, c.CapitalizedKind = true, true
+			c.Qualifier, _ = completionQualifier(source, before, COLON)
+		}
+		if stack.accepts(IDENTIFIER, ROCKET) {
+			if kind, fields := stack.resource(); kind != "" {
+				c.FieldKind = kind
+				c.UsedFields = make(map[string]bool)
+				addUsedFields(c.UsedFields, fields, completionPoint{})
+			}
+		}
+	}
+
+	point := completionPointAt(source, c.Start)
+	if c.Variables || c.Functions || c.Classes {
+		c.Scopes = completionScopes(lp.ast, stack, capture.tail, point)
+	}
+	if c.FieldKind != "" && lp.ast != nil {
+		_ = lp.ast.Apply(func(node interfaces.Node) error {
+			if res, ok := node.(*ast.StmtRes); ok && res.Kind == c.FieldKind && point.in(res) {
+				addUsedFields(c.UsedFields, res.Contents, point)
+			}
+			return nil
+		})
+	}
+	return c
+}
+
+// This is the only hook in the generated parser. Lexing and all reductions,
+// including syntax-error recovery, still run as usual.
+func completionLookahead(lex yyLexer, value *yySymType, stack []yySymType) (int, int) {
+	lp := cast(lex)
+	if lp.completion == nil {
+		return yylex1(lex, value)
+	}
+	previous := len(lp.tokens.spans)
+	char, terminal := yylex1(lex, value)
+	err, _ := lp.lexerErr.(*LexParseErr)
+	invalidIdentifier := char == ERROR && err != nil && err.Err == ErrLexerInvalidIdentifier
+	lp.completion.lookahead(lp.tokens, char, previous, invalidIdentifier, stack)
+	return char, terminal
+}
+
+func (c *completionCapture) lookahead(tokens *tokenCollector, char, previous int, invalidIdentifier bool, stack []yySymType) {
+	if char == 0 {
+		c.tail = slices.Clone(stack)
+	}
+	if c.stack != nil {
+		return
+	}
+	i := len(tokens.spans)
+	if i > previous {
+		tok := tokens.spans[i-1]
+		if tok.terminal == char {
+			i--
+			switch {
+			case char == STRING && tok.Start < c.offset && c.offset < tok.End:
+				c.start, c.end, c.quoted = tok.Start+1, tok.End-1, true
+			case char == ERROR && tokens.source[tok.Start:tok.End] == "\"" && tok.Start < c.offset &&
+				!strings.ContainsRune(tokens.source[tok.End:c.offset], '\n'):
+				c.start, c.end, c.quoted = tok.End, len(tokens.source), true
+				c.unclosed = true
+				if newline := strings.IndexByte(tokens.source[c.offset:], '\n'); newline >= 0 {
+					c.end = c.offset + newline
+				}
+			case tok.Start <= c.offset && c.offset <= tok.End && (completionWord(char) || invalidIdentifier):
+				c.start, c.end = tok.Start, tok.End
+			case tok.Start < c.offset:
+				return
+			}
+		}
+	}
+	c.stack, c.anchor = slices.Clone(stack), i
+}
+
+func completionWord(terminal int) bool {
+	if terminal == IDENTIFIER || terminal == CAPITALIZED_IDENTIFIER {
+		return true
+	}
+	return slices.ContainsFunc(completionWords[:], func(word completionKeyword) bool { return word.terminal == terminal })
+}
+
+func lastTerminal(tokens []TokenSpan) int {
+	if len(tokens) == 0 {
+		return 0
+	}
+	return tokens[len(tokens)-1].terminal
+}
+
+// The grammar allows spaces between tokens. Reconstruct the qualifier from
+// the terminals and their source spans instead of assuming byte adjacency.
+func completionQualifier(source string, before []TokenSpan, separator int) (string, []TokenSpan) {
+	i := len(before)
+	for i >= 2 && before[i-1].terminal == separator && completionWord(before[i-2].terminal) {
+		i -= 2
+	}
+	if i == len(before) {
+		return "", before
+	}
+	var name strings.Builder
+	for _, token := range before[i:] {
+		name.WriteString(source[token.Start:token.End])
+	}
+	return name.String(), before[:i]
+}
+
+type completionKeyword struct {
+	terminal int
+	text     string
+}
+
+// completionStack runs syntax-only probes against the exact automaton tables
+// used by yyParse, without re-running reductions' Go actions. The real parser
+// already did error recovery before this stack was captured; probes must not
+// recover, since recovery would turn an invalid candidate into a valid one.
+type completionStack []yySymType
+
+func (s completionStack) accepts(terminals ...int) bool {
+	var local [48]int
+	states := local[:0]
+	for _, v := range s {
+		states = append(states, v.yys)
+	}
+	for _, terminal := range terminals {
+		token := int(yyTok2[terminal-yyPrivate])
+		for {
+			state := states[len(states)-1]
+			if base := int(yyPact[state]); base > yyFlag && base+token >= 0 && base+token < yyLast {
+				if next := int(yyAct[base+token]); int(yyChk[next]) == token {
+					states = append(states, next)
+					break
+				}
+			}
+			action := int(yyDef[state])
+			if action == -2 {
+				i := 0
+				for yyExca[i] != -1 || int(yyExca[i+1]) != state {
+					i += 2
+				}
+				i += 2
+				for yyExca[i] >= 0 && int(yyExca[i]) != token {
+					i += 2
+				}
+				action = int(yyExca[i+1])
+			}
+			if action <= 0 {
+				return false
+			}
+			states = states[:len(states)-int(yyR2[action])]
+			lhs := int(yyR1[action])
+			base := int(yyPgo[lhs])
+			next := base + states[len(states)-1] + 1
+			if next >= yyLast || int(yyChk[yyAct[next]]) != -lhs {
+				next = base
+			}
+			states = append(states, int(yyAct[next]))
+		}
+	}
+	return true
+}
+
+func (s completionStack) at(index, terminal int) bool {
+	return index >= 0 && index < len(s) && yyChk[s[index].yys] == int16(yyTok2[terminal-yyPrivate])
+}
+
+func (s completionStack) resource() (string, []ast.StmtResContents) {
+	for i := len(s) - 1; i >= 2; i-- {
+		if !s.at(i, OPEN_CURLY) {
+			continue
+		}
+		// resource: colon_identifier expr OPEN_CURLY resource_body CLOSE_CURLY
+		if yyChk[s[i-2].yys] < 0 && s[i-2].str != "" && s[i-1].expr != nil {
+			if i+1 < len(s) {
+				return s[i-2].str, s[i+1].resContents
+			}
+			return s[i-2].str, nil
+		}
+		break
+	}
+	return "", nil
+}
+
+func addUsedFields(used map[string]bool, contents []ast.StmtResContents, except completionPoint) {
+	for _, content := range contents {
+		if field, ok := content.(*ast.StmtResField); ok && completionPointOf(field) != except {
+			used[field.Field] = true
+		}
+	}
+}
+
+// The yacc coordinates match the lexer's rune columns, not LSP's UTF-16.
+type completionPoint struct{ row, col int }
+
+func completionPointAt(source string, offset int) completionPoint {
+	before := source[:offset]
+	return completionPoint{strings.Count(before, "\n"), utf8.RuneCountInString(before[strings.LastIndexByte(before, '\n')+1:])}
+}
+
+func completionPointOf(node interface{ Pos() (int, int) }) completionPoint {
+	row, col := node.Pos()
+	return completionPoint{row, col}
+}
+
+func (p completionPoint) before(other completionPoint) bool {
+	return p.row < other.row || p.row == other.row && p.col < other.col
+}
+
+func (p completionPoint) in(node interfaces.PositionableNode) bool {
+	if !node.IsSet() || p.before(completionPointOf(node)) {
+		return false
+	}
+	row, col := node.End()
+	return p.before(completionPoint{row, col})
+}
+
+func completionScopes(program interfaces.Stmt, stack, tail completionStack, cursor completionPoint) []CompletionScope {
+	root := completionPoint{-1, -1}
+	frames := map[completionPoint]CompletionScope{root: {}}
+	// Lexer/parser error recovery can leave a class or function incomplete.
+	// Preserve scope frames still on the stack, then supplement them with
+	// complete ASTs when possible (including declarations after the cursor).
+	for _, states := range []completionStack{stack, tail} {
+		for i := range states {
+			if states.at(i, OPEN_CURLY) {
+				key := completionPoint{states[i].row, states[i].col}
+				if cursor.before(key) {
+					continue
+				}
+				frame := frames[key]
+				frame.Args = states.blockArgs(i)
+				if i+1 < len(states) {
+					if prog, ok := states[i+1].stmt.(*ast.StmtProg); ok {
+						frame.Program = prog
+					}
+				}
+				if frame.Program != nil || len(frame.Args) != 0 {
+					frames[key] = frame
+				}
+			}
+		}
+		if len(states) >= 2 {
+			if prog, ok := states[1].stmt.(*ast.StmtProg); ok {
+				frames[root] = CompletionScope{Program: prog}
+			}
+		}
+	}
+	add := func(body interfaces.Node, args []*interfaces.Arg) {
+		if located, ok := body.(interfaces.PositionableNode); ok && cursor.in(located) {
+			key := completionPointOf(located)
+			frame := frames[key]
+			if prog, ok := body.(*ast.StmtProg); ok {
+				frame.Program = prog
+			}
+			if args != nil {
+				frame.Args = args
+			}
+			frames[key] = frame
+		}
+	}
+	if prog, ok := program.(*ast.StmtProg); ok {
+		frames[root] = CompletionScope{Program: prog}
+		_ = prog.Apply(func(node interfaces.Node) error {
+			switch node := node.(type) {
+			case *ast.StmtProg:
+				if node != prog {
+					add(node, nil)
+				}
+			case *ast.StmtFor:
+				add(node.Body, completionLoopArgs(node.Index, node.Value))
+			case *ast.StmtForKV:
+				add(node.Body, completionLoopArgs(node.Key, node.Val))
+			case *ast.StmtClass:
+				add(node.Body, node.Args)
+			case *ast.ExprFunc:
+				add(node.Body, node.Args)
+			}
+			return nil
+		})
+	}
+	keys := make([]completionPoint, 0, len(frames))
+	for key := range frames {
+		keys = append(keys, key)
+	}
+	slices.SortFunc(keys, func(a, b completionPoint) int {
+		if a.row != b.row {
+			return b.row - a.row
+		}
+		return b.col - a.col
+	})
+	out := make([]CompletionScope, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, frames[key])
+	}
+	return out
+}
+
+func completionLoopArgs(first, second string) []*interfaces.Arg {
+	return []*interfaces.Arg{{Name: first}, {Name: second}}
+}
+
+func (s completionStack) blockArgs(open int) []*interfaces.Arg {
+	// FOR var_identifier COMMA var_identifier IN expr OPEN_CURLY.
+	if (s.at(open-6, FOR) || s.at(open-6, FORKV)) && s.at(open-2, IN) {
+		return completionLoopArgs(s[open-5].str, s[open-3].str)
+	}
+	// Function/class bodies can follow a parenthesized argument list and,
+	// for functions, an optional return type.
+	i := open - 1
+	if i > 0 && s[i].typ != nil {
+		i--
+	}
+	if s.at(i, CLOSE_PAREN) && s.at(i-2, OPEN_PAREN) {
+		if s.at(i-3, FUNC_IDENTIFIER) || s.at(i-4, FUNC_IDENTIFIER) || s.at(i-4, CLASS_IDENTIFIER) {
+			return s[i-1].args
+		}
+	}
+	return nil
+}

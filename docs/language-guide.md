@@ -39,6 +39,16 @@ for highlighting. Tokens describe roles, not colors: for example, `collect`
 introduces a resource collection statement but names a namespace in
 `collect.res(...)`. The client chooses how to display those roles.
 
+Completion uses the active buffer, including unsaved edits to import aliases.
+Formatting also works on the active buffer: it returns edits in the canonical
+`mgmt fmt` style, not changes to the file on disk. A buffer that already has
+that style, or that cannot be parsed, receives no formatting edits.
+
+Rename is a workspace operation. It targets a source declaration, not every
+occurrence of its name. The server checks the proposed name against the
+compiler's bindings before returning edits. If it cannot verify that the
+other names still refer to the same declarations, the rename is refused.
+
 Open the project folder in your editor. The server uses the local folders
 reported by the editor in `workspaceFolders`, or its local `rootUri` when no
 local workspace folders are supplied. No project-specific LSP settings are

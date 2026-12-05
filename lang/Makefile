@@ -37,7 +37,7 @@ build: parser/lexer.nn.go parser/y.go interpolate/parse.generated.go
 clean:
 	@rm -f parser/lexer.nn.go parser/y.go parser/y.output interpolate/parse.generated.go || true
 
-parser/lexer.nn.go: parser/lexer.nex parser/lexer-state-reuse.patch parser/lexer-token-stream.patch
+parser/lexer.nn.go: parser/lexer.nex parser/lexer-state-reuse.patch parser/lexer-token-stream.patch parser/lexer-completion.awk
 	@echo "Generating: lexer..."
 	# Stage the output so a failed generation cannot publish an unpatched lexer.
 	set -e; \
@@ -49,15 +49,25 @@ parser/lexer.nn.go: parser/lexer.nex parser/lexer-state-reuse.patch parser/lexer
 	gofmt -s -w "$$out"; \
 	patch -f -F 0 "$$out" < parser/lexer-state-reuse.patch; \
 	patch -f -F 0 "$$out" < parser/lexer-token-stream.patch; \
+	awk -f parser/lexer-completion.awk "$<" >> "$$out"; \
 	../misc/header.sh "$$out"; \
 	mv "$$out" "$@"
 
-parser/y.go: parser/parser.y
+parser/y.go: parser/parser.y parser/y-completion.patch
 	@echo "Generating: parser..."
-	goyacc -v parser/y.output -o $@ $<
-	gofmt -s -w $@
-	goimports -l -w $@ > /dev/null # needed because it's a mess
-	@ROOT="$$( cd "$$( dirname "$${BASH_SOURCE[0]}" )" && cd .. && pwd )" && $$ROOT/misc/header.sh '$@'
+	set -e; \
+	tmpdir=$$(mktemp -d "$@.XXXXXX"); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	mkdir "$$tmpdir/parser"; \
+	ln -s "$$PWD/$<" "$$tmpdir/$<"; \
+	(cd "$$tmpdir" && goyacc -v parser/y.output -o parser/y.go "$<"); \
+	out="$$tmpdir/$@"; \
+	gofmt -s -w "$$out"; \
+	goimports -w "$$out"; \
+	patch -f -F 0 "$$out" < parser/y-completion.patch; \
+	../misc/header.sh "$$out"; \
+	mv "$$tmpdir/parser/y.output" parser/y.output; \
+	mv "$$out" "$@"
 
 interpolate/parse.generated.go: interpolate/parse.rl
 	@echo "Generating: interpolation..."

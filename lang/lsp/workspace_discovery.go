@@ -51,18 +51,38 @@ const (
 // workspaceDiscovery is one root-confined view of the inputs needed by the
 // compiler. Its reverse graph selects programs; it never binds identifiers.
 type workspaceDiscovery struct {
-	root       string
-	entries    []string
-	sources    map[string]string
-	blocked    map[string]bool
-	byFile     map[string][]*workspaceProgram
-	incomplete bool
+	root             string
+	entries          []string
+	sources          map[string]string
+	blocked          map[string]bool
+	byFile           map[string][]*workspaceProgram
+	incomplete       bool
+	renameIncomplete bool
 }
 
 func (d *workspaceDiscovery) entriesFor(target string) []string {
+	var entries []string
+	d.visitDependents(target, func(program *workspaceProgram) {
+		if program.entry != "" {
+			entries = append(entries, program.entry)
+		}
+	})
+	slices.Sort(entries)
+	return entries
+}
+
+func (d *workspaceDiscovery) metadataOwns(source string) bool {
+	for _, program := range d.byFile[source] {
+		if filepath.Base(program.entry) == interfaces.MetadataFilename {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *workspaceDiscovery) visitDependents(target string, visit func(*workspaceProgram)) {
 	pending := append([]*workspaceProgram(nil), d.byFile[target]...)
 	seen := make(map[*workspaceProgram]bool)
-	var entries []string
 	for len(pending) > 0 {
 		last := len(pending) - 1
 		program := pending[last]
@@ -71,13 +91,9 @@ func (d *workspaceDiscovery) entriesFor(target string) []string {
 			continue
 		}
 		seen[program] = true
-		if program.entry != "" {
-			entries = append(entries, program.entry)
-		}
+		visit(program)
 		pending = append(pending, program.importers...)
 	}
-	slices.Sort(entries)
-	return entries
 }
 
 func (i *workspaceIndex) candidates(ctx context.Context, roots []string, overlay map[string]string, ambiguous map[string]bool, target string) *workspaceDiscovery {
@@ -134,6 +150,11 @@ func (i *workspaceIndex) candidates(ctx context.Context, roots []string, overlay
 			break
 		}
 	}
+	for name := range ambiguous {
+		if workspacePathWithin(root.Name(), name) {
+			w.renameIncomplete = true
+		}
+	}
 	var open []string
 	for name := range overlay {
 		if name != target && workspaceSourceName(name) && workspacePathWithin(root.Name(), name) {
@@ -142,33 +163,42 @@ func (i *workspaceIndex) candidates(ctx context.Context, roots []string, overlay
 	}
 	slices.Sort(open)
 	for _, name := range open {
+		if !w.incomplete && w.read(name) == nil {
+			w.renameIncomplete = true
+		}
 		g.addEntry(name)
 	}
 	entries := w.walk(workspaceMaxScanEntries)
 	slices.Sort(entries)
 	for _, name := range entries {
+		if !w.incomplete && w.read(name) == nil {
+			w.renameIncomplete = true
+		}
 		g.addEntry(name)
 	}
 	i.saved, i.open = w.saved, w.open
 
 	d := &workspaceDiscovery{
 		root: root.Name(), sources: w.sources, blocked: w.blocked, byFile: g.byFile,
-		incomplete: w.incomplete || w.oversized[target],
+		incomplete:       w.incomplete || w.oversized[target],
+		renameIncomplete: w.renameIncomplete,
 	}
 	d.entries = d.entriesFor(target)
 	return d
 }
 
 type workspaceSyntax struct {
-	text     string
-	imports  []*interfaces.ImportData
-	metadata *interfaces.Metadata
+	text           string
+	imports        []*interfaces.ImportData
+	metadata       *interfaces.Metadata
+	importsUnknown bool
 }
 
 func parseWorkspaceSyntax(name, text string) *workspaceSyntax {
 	file := &workspaceSyntax{text: text}
 	if filepath.Base(name) == interfaces.MetadataFilename {
 		file.metadata, _ = interfaces.ParseMetadata(strings.NewReader(text))
+		file.importsUnknown = file.metadata == nil
 		return file
 	}
 	// The lexer spells this keyword literally. This cheap negative check
@@ -178,6 +208,12 @@ func parseWorkspaceSyntax(name, text string) *workspaceSyntax {
 	}
 	program, err := parser.LexParse(io.MultiReader(strings.NewReader(text), strings.NewReader("\n")))
 	if err != nil || program == nil {
+		// Parser recovery can fail after a real import. A mention in a
+		// comment or a literal cannot hide a reverse dependency.
+		_, tokens, _ := parser.LexParseWithSemanticTokens(text)
+		file.importsUnknown = slices.ContainsFunc(tokens, func(token parser.TokenSpan) bool {
+			return token.Type == "keyword" && text[token.Start:token.End] == "import"
+		})
 		return file
 	}
 	_ = program.Apply(func(node interfaces.Node) error {
@@ -200,6 +236,7 @@ type workspaceProgramKey struct {
 
 type workspaceProgram struct {
 	entry     string
+	source    string
 	importers []*workspaceProgram
 }
 
@@ -226,6 +263,9 @@ func (g *workspaceGraph) visit(input string, parent *interfaces.Metadata, depth 
 	name := filepath.Clean(input)
 	isMetadata := filepath.Base(name) == interfaces.MetadataFilename
 	file := g.read(name)
+	if file != nil && isMetadata && file.importsUnknown {
+		g.renameIncomplete = true
+	}
 	if file == nil || isMetadata && file.metadata == nil {
 		return nil
 	}
@@ -268,8 +308,11 @@ func (g *workspaceGraph) visit(input string, parent *interfaces.Metadata, depth 
 			childParent = parent
 		}
 	}
+	if file.importsUnknown {
+		g.renameIncomplete = true
+	}
 
-	state := &workspaceProgram{}
+	state := &workspaceProgram{source: source}
 	g.states[key] = state
 	g.byFile[source] = append(g.byFile[source], state)
 	g.active[name] = true

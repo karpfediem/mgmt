@@ -70,21 +70,22 @@ type workspacePathInfo struct {
 }
 
 type workspaceInputs struct {
-	ctx          context.Context
-	root         *os.Root
-	overlay      map[string]string
-	ambiguous    map[string]bool
-	previous     map[string]workspaceSavedInput
-	saved        map[string]workspaceSavedInput
-	previousOpen map[string]*workspaceSyntax
-	open         map[string]*workspaceSyntax
-	stats        map[string]workspacePathInfo
-	parsed       map[string]*workspaceSyntax
-	sources      map[string]string
-	blocked      map[string]bool
-	oversized    map[string]bool
-	remaining    int // source bytes, including overlays and cache hits
-	incomplete   bool
+	ctx              context.Context
+	root             *os.Root
+	overlay          map[string]string
+	ambiguous        map[string]bool
+	previous         map[string]workspaceSavedInput
+	saved            map[string]workspaceSavedInput
+	previousOpen     map[string]*workspaceSyntax
+	open             map[string]*workspaceSyntax
+	stats            map[string]workspacePathInfo
+	parsed           map[string]*workspaceSyntax
+	sources          map[string]string
+	blocked          map[string]bool
+	oversized        map[string]bool
+	remaining        int // source bytes, including overlays and cache hits
+	incomplete       bool
+	renameIncomplete bool
 }
 
 func workspacePathWithin(root, name string) bool {
@@ -200,6 +201,7 @@ func (w *workspaceInputs) read(name string) *workspaceSyntax {
 func (w *workspaceInputs) readInput(name string) *workspaceSyntax {
 	info, err := w.stat(name)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		w.renameIncomplete = true
 		return nil
 	}
 	text, open := w.overlay[name]
@@ -311,6 +313,8 @@ func (w *workspaceInputs) walk(limit int) []string {
 				info, err := w.stat(name)
 				if err == nil && info.IsDir() {
 					queue = append(queue, directory{name: name, info: info})
+				} else {
+					w.renameIncomplete = true
 				}
 			} else if entry.Type().IsRegular() && workspaceSourceName(name) {
 				entries = append(entries, name)
@@ -330,11 +334,13 @@ func (w *workspaceInputs) walkDirectory(name string, expected fs.FileInfo, remai
 	}
 	f, err := w.root.OpenFile(rel, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
+		w.renameIncomplete = true
 		return
 	}
 	defer f.Close()
 	actual, err := f.Stat()
 	if err != nil || expected != nil && !os.SameFile(expected, actual) {
+		w.renameIncomplete = true
 		return
 	}
 	for *remaining > 0 && w.ctx.Err() == nil {
@@ -342,6 +348,9 @@ func (w *workspaceInputs) walkDirectory(name string, expected fs.FileInfo, remai
 		*remaining -= len(batch)
 		for _, entry := range batch {
 			visit(filepath.Join(name, entry.Name()), entry)
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			w.renameIncomplete = true
 		}
 		if err != nil || len(batch) == 0 {
 			return
