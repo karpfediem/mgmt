@@ -155,10 +155,44 @@ func TestWorkspaceDiscoveryLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fd.Close()
-	inputs := &workspaceInputs{ctx: t.Context(), root: fd}
+	inputs := index.inputs(t.Context(), "", fd, nil, nil)
 	inputs.walk(2)
 	if !inputs.incomplete {
 		t.Fatal("exhausted directory inventory must not look complete")
+	}
+}
+
+func TestWorkspaceInputBoundaries(t *testing.T) {
+	root := t.TempDir()
+	saved := putDiscoveryInput(t, root, "nested/saved.mcl", "$value = 1\n")
+	open := filepath.Join(root, "nested", "open.mcl")
+	overlay := map[string]string{open: "$value = 2\n"}
+	separator := string(filepath.Separator)
+	fd, err := os.OpenRoot(root + separator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+
+	var index workspaceIndex
+	disk := index.inputs(t.Context(), "", fd, overlay, nil)
+	if file := disk.read(saved); file == nil || file.text != "$value = 1\n" {
+		t.Fatalf("trailing separator hid a saved input: %+v", file)
+	}
+	if file := disk.read(open); file == nil || file.text != overlay[open] {
+		t.Fatalf("trailing separator hid an open input: %+v", file)
+	}
+	escape := root + separator + ".." + separator + "other.mcl"
+	if workspacePathWithin(root+separator, escape) || workspacePathWithin(root+separator, root) {
+		t.Fatal("strict containment should reject a traversal and the root itself")
+	}
+
+	virtual := index.inputs(t.Context(), filepath.VolumeName(root)+separator, nil, overlay, nil)
+	if file := virtual.read(open); file == nil || file.text != overlay[open] || virtual.read(saved) != nil {
+		t.Fatalf("virtual volume root should see editor buffers but not disk: %+v", file)
+	}
+	if none := index.inputs(t.Context(), "", nil, overlay, nil); none.read(open) != nil {
+		t.Fatal("an absent root must not act as the filesystem root")
 	}
 }
 

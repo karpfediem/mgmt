@@ -219,16 +219,43 @@ func Analyze(ctx context.Context, entry string, files map[string]string) (*Resul
 	if _, ok := sources[entry]; !ok {
 		return nil, fmt.Errorf("entry %q is not in the source snapshot", entry)
 	}
-	return analyze(ctx, entry, fs, sources, "/"+interfaces.ModuleDirectory, nil, time.Time{}, false)
+	return analyze(ctx, entry, fs, sources, "/"+interfaces.ModuleDirectory, nil, time.Time{}, withTypes)
 }
 
-func analyze(ctx context.Context, entry string, fs engine.Fs, sources map[string]*source, modules string, timings *Timings, started time.Time, bindingsOnly bool) (*Result, error) {
-	input, err := inputs.ParseInput(entry, fs)
+type analysisMode uint8
+
+const (
+	withTypes analysisMode = iota
+	bindingsOnly
+	diagnosticsOnly
+)
+
+type frontend struct {
+	scoped   interfaces.Stmt
+	trace    *bindingTrace
+	solution *unification.InvariantSolution
+}
+
+func analyze(ctx context.Context, entry string, fs engine.Fs, sources map[string]*source, modules string, timings *Timings, started time.Time, mode analysisMode) (*Result, error) {
+	compiled, err := compile(ctx, entry, fs, sources, modules, timings, started, mode)
+	if compiled.trace == nil {
+		return nil, err
+	}
+	indexStarted := timings.start()
+	result := compiled.trace.result(compiled.solution)
+	if timings != nil {
+		timings.Index = time.Since(indexStarted)
+	}
+	return result, err
+}
+
+func compile(ctx context.Context, entry string, fs engine.Fs, sources map[string]*source, modules string, timings *Timings, started time.Time, mode analysisMode) (frontend, error) {
+	input, err := inputs.ParseFileInput(entry, fs)
 	if timings != nil {
 		timings.Input = time.Since(started)
 	}
 	if err != nil {
-		return nil, err
+		return frontend{}, err
 	}
 
 	// Like the editor's syntax check, allow a buffer without the final LF.
@@ -241,9 +268,10 @@ func analyze(ctx context.Context, entry string, fs engine.Fs, sources map[string
 		}
 		return stmt, err
 	}
+	file := &interfaces.SourceFile{FS: input.FS, Path: input.Base + input.Metadata.Main}
 	program, err := parse(bytes.NewReader(input.Main))
 	if err != nil {
-		return nil, fmt.Errorf("could not parse %s: %w", entry, err)
+		return frontend{}, fmt.Errorf("could not parse %s: %w", file.Path, interfaces.ParseErrorAt(err, file))
 	}
 	scopeStarted := timings.start()
 	var entryParse time.Duration
@@ -255,70 +283,72 @@ func analyze(ctx context.Context, entry string, fs engine.Fs, sources map[string
 		if timings != nil {
 			timings.Scope = time.Since(scopeStarted)
 		}
-		return nil, err
+		return frontend{}, err
 	}
 	root := &pgraph.SelfVertex{Graph: importGraph}
 	importGraph.AddVertex(root)
 
-	trace := newBindingTrace(fs, sources)
 	logf := func(string, ...interface{}) {}
 	data := &interfaces.Data{
-		Fs:                    input.FS,
-		FsURI:                 input.FS.URI(),
-		Base:                  input.Base,
-		Files:                 input.Files,
-		Imports:               root,
-		Metadata:              input.Metadata,
-		Modules:               modules,
-		LexParser:             parse,
-		StrInterpolater:       interpolate.StrInterpolate,
-		Logf:                  logf,
-		StaticOnly:            true,
-		OnVariableBinding:     trace.bound,
-		OnVariableDeclaration: trace.declared,
-		OnNamedReference:      trace.named,
+		Fs:              input.FS,
+		Source:          file,
+		FsURI:           input.FS.URI(),
+		Base:            input.Base,
+		Files:           input.Files,
+		Imports:         root,
+		Metadata:        input.Metadata,
+		Modules:         modules,
+		LexParser:       parse,
+		StrInterpolater: interpolate.StrInterpolate,
+		Logf:            logf,
+		StaticOnly:      true,
+	}
+	var trace *bindingTrace
+	if mode != diagnosticsOnly {
+		trace = newBindingTrace(fs, sources)
+		data.OnVariableBinding = trace.bound
+		data.OnVariableDeclaration = trace.declared
+		data.OnNamedReference = trace.named
 	}
 	scoped, err := lang.ScopeProgram(program, data, "")
 	if timings != nil {
 		timings.Scope = time.Since(scopeStarted) - (timings.Parse - entryParse)
 	}
 	if err != nil {
-		return nil, err
+		return frontend{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return frontend{}, err
 	}
-	if bindingsOnly {
-		return trace.result(nil), nil
+	if mode == bindingsOnly {
+		return frontend{scoped: scoped, trace: trace}, nil
 	}
 
 	unifyStarted := timings.start()
 	solver, err := unification.LookupDefault()
 	var solution *unification.InvariantSolution
 	if err == nil {
-		capture := &solverCapture{Solver: solver}
+		var capture *solverCapture
+		if mode == withTypes {
+			capture = &solverCapture{Solver: solver}
+			solver = capture
+		}
 		unifier := &unification.Unifier{
 			AST:          scoped,
-			Solver:       capture,
+			Solver:       solver,
 			UnifiedState: types.NewUnifiedState(),
 			Logf:         logf,
 		}
 		if err = unifier.Unify(ctx); err != nil {
 			err = fmt.Errorf("could not unify types: %w", err)
-		} else {
+		} else if capture != nil {
 			solution = capture.solution
 		}
 	}
 	if timings != nil {
 		timings.Unify = time.Since(unifyStarted)
 	}
-
-	indexStarted := timings.start()
-	result := trace.result(solution)
-	if timings != nil {
-		timings.Index = time.Since(indexStarted)
-	}
-	return result, err
+	return frontend{scoped: scoped, trace: trace, solution: solution}, err
 }
 
 // Keep the per-expression solution, but only expose it when Unify also

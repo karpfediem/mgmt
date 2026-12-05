@@ -55,6 +55,84 @@ const (
 	operatorArgName = "op" // something short and arbitrary
 )
 
+// EvalArithmetic evaluates numeric arithmetic on known built-in values,
+// without invoking the function registry. A nil result and nil error means
+// the operator or its operands are outside this subset.
+func EvalArithmetic(op string, lhs, rhs types.Value) (types.Value, error) {
+	switch lhs.(type) {
+	case *types.IntValue:
+		if _, ok := rhs.(*types.IntValue); ok {
+			return evalArithmetic(op, types.KindInt, lhs, rhs)
+		}
+	case *types.FloatValue:
+		if _, ok := rhs.(*types.FloatValue); ok {
+			return evalArithmetic(op, types.KindFloat, lhs, rhs)
+		}
+	}
+	return nil, nil
+}
+
+func evalArithmetic(op string, kind types.Kind, lhs, rhs types.Value) (types.Value, error) {
+	switch kind {
+	case types.KindInt:
+		l, r := lhs.Int(), rhs.Int()
+		if op == "/" {
+			return divide(float64(l), float64(r))
+		}
+		if v, ok := arithmetic(op, l, r); ok {
+			return &types.IntValue{V: v}, nil
+		}
+	case types.KindFloat:
+		l, r := lhs.Float(), rhs.Float()
+		if op == "/" {
+			return divide(l, r)
+		}
+		if v, ok := arithmetic(op, l, r); ok {
+			return &types.FloatValue{V: v}, nil
+		}
+	}
+	return nil, nil
+}
+
+func arithmetic[T int64 | float64](op string, lhs, rhs T) (T, bool) {
+	switch op {
+	case "+":
+		return lhs + rhs, true
+	case "-":
+		return lhs - rhs, true
+	case "*":
+		return lhs * rhs, true
+	}
+	return 0, false
+}
+
+func divide(lhs, rhs float64) (types.Value, error) {
+	if rhs == 0 {
+		return nil, interfaces.Sentinelf("can't divide by zero")
+	}
+	return &types.FloatValue{V: lhs / rhs}, nil
+}
+
+func arithmeticCall(op string) interfaces.FuncSig {
+	return func(_ context.Context, args []types.Value) (types.Value, error) {
+		if len(args) != 2 {
+			return nil, fmt.Errorf("invalid len %d", len(args))
+		}
+		lhs, rhs := args[0], args[1]
+		typ := lhs.Type()
+		if err := typ.Cmp(rhs.Type()); err != nil {
+			return nil, errwrap.Wrapf(err, "invalid arg types")
+		}
+		if op == "+" && typ.Kind == types.KindStr {
+			return &types.StrValue{V: lhs.Str() + rhs.Str()}, nil
+		}
+		if v, err := evalArithmetic(op, typ.Kind, lhs, rhs); v != nil || err != nil {
+			return v, err
+		}
+		return nil, fmt.Errorf("unsupported kind: %+v", typ.Kind)
+	}
+}
+
 func init() {
 	info := &simple.Info{
 		Pure: true,
@@ -70,40 +148,7 @@ func init() {
 			"func(int, int) int",       // addition
 			"func(float, float) float", // floating-point addition
 		}),
-		F: func(ctx context.Context, input []types.Value) (types.Value, error) {
-			if l := len(input); l != 2 { // catch programming bugs
-				return nil, fmt.Errorf("invalid len %d", l)
-			}
-			// Both args should be the same type for this function.
-			if err := input[0].Type().Cmp(input[1].Type()); err != nil {
-				// This check is required because of speculation.
-				// Perhaps a bug in our earlier speculation code?
-				return nil, errwrap.Wrapf(err, "invalid arg types")
-				// TODO: speculation error instead?
-				//return nil, funcs.ErrCantSpeculate
-			}
-
-			switch k := input[0].Type().Kind; k {
-			case types.KindStr:
-				return &types.StrValue{
-					V: input[0].Str() + input[1].Str(),
-				}, nil
-
-			case types.KindInt:
-				// FIXME: check for overflow?
-				return &types.IntValue{
-					V: input[0].Int() + input[1].Int(),
-				}, nil
-
-			case types.KindFloat:
-				return &types.FloatValue{
-					V: input[0].Float() + input[1].Float(),
-				}, nil
-
-			default:
-				return nil, fmt.Errorf("unsupported kind: %+v", k)
-			}
-		},
+		F: arithmeticCall("+"),
 	})
 
 	RegisterOperator("-", &simple.Scaffold{
@@ -113,34 +158,7 @@ func init() {
 			"func(int, int) int",       // subtraction
 			"func(float, float) float", // floating-point subtraction
 		}),
-		F: func(ctx context.Context, input []types.Value) (types.Value, error) {
-			if l := len(input); l != 2 { // catch programming bugs
-				return nil, fmt.Errorf("invalid len %d", l)
-			}
-			// Both args should be the same type for this function.
-			if err := input[0].Type().Cmp(input[1].Type()); err != nil {
-				// This check is required because of speculation.
-				// Perhaps a bug in our earlier speculation code?
-				return nil, errwrap.Wrapf(err, "invalid arg types")
-				// TODO: speculation error instead?
-				//return nil, funcs.ErrCantSpeculate
-			}
-
-			switch k := input[0].Type().Kind; k {
-			case types.KindInt:
-				return &types.IntValue{
-					V: input[0].Int() - input[1].Int(),
-				}, nil
-
-			case types.KindFloat:
-				return &types.FloatValue{
-					V: input[0].Float() - input[1].Float(),
-				}, nil
-
-			default:
-				return nil, fmt.Errorf("unsupported kind: %+v", k)
-			}
-		},
+		F: arithmeticCall("-"),
 	})
 
 	RegisterOperator("*", &simple.Scaffold{
@@ -150,35 +168,7 @@ func init() {
 			"func(int, int) int",       // multiplication
 			"func(float, float) float", // floating-point multiplication
 		}),
-		F: func(ctx context.Context, input []types.Value) (types.Value, error) {
-			if l := len(input); l != 2 { // catch programming bugs
-				return nil, fmt.Errorf("invalid len %d", l)
-			}
-			// Both args should be the same type for this function.
-			if err := input[0].Type().Cmp(input[1].Type()); err != nil {
-				// This check is required because of speculation.
-				// Perhaps a bug in our earlier speculation code?
-				return nil, errwrap.Wrapf(err, "invalid arg types")
-				// TODO: speculation error instead?
-				//return nil, funcs.ErrCantSpeculate
-			}
-
-			switch k := input[0].Type().Kind; k {
-			case types.KindInt:
-				// FIXME: check for overflow?
-				return &types.IntValue{
-					V: input[0].Int() * input[1].Int(),
-				}, nil
-
-			case types.KindFloat:
-				return &types.FloatValue{
-					V: input[0].Float() * input[1].Float(),
-				}, nil
-
-			default:
-				return nil, fmt.Errorf("unsupported kind: %+v", k)
-			}
-		},
+		F: arithmeticCall("*"),
 	})
 
 	// don't add: `func(int, float) float` or: `func(float, int) float`
@@ -189,44 +179,7 @@ func init() {
 			"func(int, int) float",     // division
 			"func(float, float) float", // floating-point division
 		}),
-		F: func(ctx context.Context, input []types.Value) (types.Value, error) {
-			if l := len(input); l != 2 { // catch programming bugs
-				return nil, fmt.Errorf("invalid len %d", l)
-			}
-			// Both args should be the same type for this function.
-			if err := input[0].Type().Cmp(input[1].Type()); err != nil {
-				// This check is required because of speculation.
-				// Perhaps a bug in our earlier speculation code?
-				return nil, errwrap.Wrapf(err, "invalid arg types")
-				// TODO: speculation error instead?
-				//return nil, funcs.ErrCantSpeculate
-			}
-
-			switch k := input[0].Type().Kind; k {
-			case types.KindInt:
-				divisor := input[1].Int()
-				if divisor == 0 {
-					// catchable with the except operator!
-					return nil, interfaces.Sentinelf("can't divide by zero")
-				}
-				return &types.FloatValue{
-					V: float64(input[0].Int()) / float64(divisor),
-				}, nil
-
-			case types.KindFloat:
-				divisor := input[1].Float()
-				if divisor == 0.0 {
-					// catchable with the except operator!
-					return nil, interfaces.Sentinelf("can't divide by zero")
-				}
-				return &types.FloatValue{
-					V: input[0].Float() / divisor,
-				}, nil
-
-			default:
-				return nil, fmt.Errorf("unsupported kind: %+v", k)
-			}
-		},
+		F: arithmeticCall("/"),
 	})
 
 	RegisterOperator("==", &simple.Scaffold{

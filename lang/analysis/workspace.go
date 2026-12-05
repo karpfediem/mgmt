@@ -77,7 +77,7 @@ func AnalyzeWorkspace(ctx context.Context, root, entry string, overlays map[stri
 		return nil, err
 	}
 	defer workspace.root.Close()
-	return workspace.analyze(ctx, entry, timings, started, false)
+	return workspace.analyze(ctx, entry, timings, started, withTypes)
 }
 
 // WorkspaceSnapshot is an immutable view of local compiler inputs. A compiler
@@ -107,16 +107,16 @@ func NewWorkspaceSnapshot(root string, files map[string]string, blocked map[stri
 // Analyze runs the regular compiler on one entry and its imports in this
 // snapshot. As with AnalyzeWorkspace, type errors can leave usable bindings.
 func (s *WorkspaceSnapshot) Analyze(ctx context.Context, entry string, timings *Timings) (*Result, error) {
-	return s.analyze(ctx, entry, timings, false)
+	return s.analyze(ctx, entry, timings, withTypes)
 }
 
 // Bindings runs the static compiler through scoping, without type inference.
 // It returns no result if the entry or its imports could not be scoped.
 func (s *WorkspaceSnapshot) Bindings(ctx context.Context, entry string) (*Result, error) {
-	return s.analyze(ctx, entry, nil, true)
+	return s.analyze(ctx, entry, nil, bindingsOnly)
 }
 
-func (s *WorkspaceSnapshot) analyze(ctx context.Context, entry string, timings *Timings, bindingsOnly bool) (*Result, error) {
+func (s *WorkspaceSnapshot) analyze(ctx context.Context, entry string, timings *Timings, mode analysisMode) (*Result, error) {
 	started := timings.start()
 	if timings != nil {
 		*timings = Timings{}
@@ -124,22 +124,32 @@ func (s *WorkspaceSnapshot) analyze(ctx context.Context, entry string, timings *
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	workspace, err := s.workspace(entry)
+	if err != nil {
+		return nil, err
+	}
+	return workspace.analyze(ctx, entry, timings, started, mode)
+}
+
+func (s *WorkspaceSnapshot) workspace(entry string) (*workspaceFS, error) {
 	if _, ok := s.files[entry]; !ok || !workspaceInput(entry) {
 		return nil, fmt.Errorf("entry %q is not in the workspace snapshot", entry)
 	}
-	workspace := &workspaceFS{
+	return &workspaceFS{
 		rootPath: s.root,
 		overlays: s.files,
 		blocked:  s.blocked,
 		dirs:     s.dirs,
 		sources:  make(map[string]*source),
-	}
-	return workspace.analyze(ctx, entry, timings, started, bindingsOnly)
+	}, nil
 }
 
-func (w *workspaceFS) analyze(ctx context.Context, entry string, timings *Timings, started time.Time, bindingsOnly bool) (*Result, error) {
-	modules := filepath.Join(w.rootPath, interfaces.ModuleDirectory) + string(filepath.Separator)
-	return analyze(ctx, entry, util.NewIOFs(w), w.sources, modules, timings, started, bindingsOnly)
+func (w *workspaceFS) modulesPath() string {
+	return filepath.Join(w.rootPath, interfaces.ModuleDirectory) + string(filepath.Separator)
+}
+
+func (w *workspaceFS) analyze(ctx context.Context, entry string, timings *Timings, started time.Time, mode analysisMode) (*Result, error) {
+	return analyze(ctx, entry, util.NewIOFs(w), w.sources, w.modulesPath(), timings, started, mode)
 }
 
 // workspaceFS adapts compiler paths (through util.NewIOFs) to one open root.

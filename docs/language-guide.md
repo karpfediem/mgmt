@@ -15,10 +15,20 @@ and pass `lsp` as the only argument. The server communicates over standard
 input and output; no separate server executable is needed.
 
 Run `mgmt lsp --help` to check whether your installed `mgmt` supports the
-command. The server reports syntax diagnostics for open documents. Go to
-Definition and Find All References use the compiler's bindings for variables,
-named MCL functions, and classes. For example, `build()` refers to a function,
-`$build()` calls a value stored in a variable, and `include build` refers to
+command. While you edit, the server reports syntax errors and checks imports,
+name resolution and types against the compiler. For example, `include service("yes")`
+is a type error if `service` takes a `bool`; changing the argument to `true`
+clears the diagnostic. An error in a local dependency is also reported at the
+import. Open buffers take precedence over saved files.
+
+The server can report a graph error that is already certain, such as a
+division by a constant zero in a value the program needs. It does not start
+the reactive engine or apply resources. A clean editor buffer is not a
+guarantee that the program will succeed at runtime.
+
+Go to Definition and Find All References use the compiler's bindings for
+variables, named MCL functions, and classes. For example, `build()` refers to
+a function, `$build()` calls a value stored in a variable, and `include build` refers to
 a class. The same spelling does not make these references interchangeable.
 
 Find All References works from the declaration or a use, including a

@@ -729,6 +729,37 @@ func (obj *StmtRes) TypeCheck() ([]*interfaces.UnificationInvariant, error) {
 	return invariants, nil
 }
 
+// checkGraphMeta checks inferred metadata and identifies the duplicate entry.
+func (obj *StmtRes) checkGraphMeta() (*StmtResMeta, error) {
+	metaNames := make(map[string]struct{})
+	for _, contents := range obj.Contents {
+		line, ok := contents.(*StmtResMeta)
+		if !ok {
+			continue
+		}
+
+		properties := []string{line.Property}
+		if line.Property == MetaField {
+			typ, err := line.MetaExpr.Type()
+			if err != nil {
+				return nil, errwrap.Wrapf(err, "unknown resource meta type")
+			}
+			if typ.Kind != types.KindStruct {
+				return nil, fmt.Errorf("unexpected resource meta kind of: %s", typ.Kind)
+			}
+			properties = typ.Ord
+		}
+
+		for _, property := range properties {
+			if _, exists := metaNames[property]; exists {
+				return line, fmt.Errorf("resource has duplicate meta entry of: %s", property)
+			}
+			metaNames[property] = struct{}{}
+		}
+	}
+	return nil, nil
+}
+
 // Graph returns the reactive function graph which is expressed by this node. It
 // includes any vertices produced by this node, and the appropriate edges to any
 // vertices that are produced by its children. Nodes which fulfill the Expr
@@ -738,46 +769,12 @@ func (obj *StmtRes) TypeCheck() ([]*interfaces.UnificationInvariant, error) {
 // to the resources created, but rather, once all the values (expressions) with
 // no outgoing edges have produced at least a single value, then the resources
 // know they're able to be built.
-//
-// This runs right after type unification. For this particular resource, we can
-// do some additional static analysis, but only after unification has been done.
-// Since I don't think it's worth extending the Stmt API for this, we can do the
-// checks here at the beginning, and error out if something was invalid. In this
-// particular case, the issue is one of catching duplicate meta fields.
 func (obj *StmtRes) Graph(env *interfaces.Env) (*pgraph.Graph, error) {
-	metaNames := make(map[string]struct{})
-	for _, x := range obj.Contents {
-		line, ok := x.(*StmtResMeta)
-		if !ok {
-			continue
+	if line, err := obj.checkGraphMeta(); err != nil {
+		if line != nil {
+			err = interfaces.HighlightHelper(obj, obj.data.Logf, err)
 		}
-
-		properties := []string{line.Property} // "noop" or "Meta" or...
-		if line.Property == MetaField {
-			// If this is the generic MetaField struct field, then
-			// we lookup the type signature to see which fields are
-			// defined. You're allowed to have more than one Meta
-			// field, but they can't contain the same field twice.
-
-			typ, err := line.MetaExpr.Type() // must be known now
-			if err != nil {
-				// programming error in type unification
-				return nil, errwrap.Wrapf(err, "unknown resource meta type")
-			}
-			if t := typ.Kind; t != types.KindStruct {
-				return nil, fmt.Errorf("unexpected resource meta kind of: %s", t)
-			}
-			properties = typ.Ord // list of field names in this struct
-		}
-
-		for _, property := range properties {
-			// Was the meta entry already seen in this resource?
-			if _, exists := metaNames[property]; exists {
-				err := fmt.Errorf("resource has duplicate meta entry of: %s", property)
-				return nil, interfaces.HighlightHelper(obj, obj.data.Logf, err)
-			}
-			metaNames[property] = struct{}{}
-		}
+		return nil, err
 	}
 
 	graph, err := pgraph.NewGraph("res")
@@ -4604,6 +4601,9 @@ func (obj *StmtProg) Init(data *interfaces.Data) error {
 	obj.nodeOrder = []interfaces.Stmt{}
 	for _, x := range obj.Body {
 		if err := x.Init(data); err != nil {
+			if data.StaticOnly {
+				return interfaces.HighlightHelper(x, data.Logf, err)
+			}
 			return err
 		}
 	}
@@ -4979,7 +4979,7 @@ func (obj *StmtProg) nextVertex(info *interfaces.ImportData) (*pgraph.SelfVertex
 
 // importScope is a helper function called from SetScope. If it can't find a
 // particular scope, then it can also run the downloader if it is available.
-func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.Scope) (*interfaces.Scope, error) {
+func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.Scope, importedAt *interfaces.Textarea) (*interfaces.Scope, error) {
 	if obj.data.Debug {
 		obj.data.Logf("import: %s", info.Name)
 	}
@@ -4995,7 +4995,7 @@ func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.
 		}
 
 		// Our embedded scope might also have some functions to add in!
-		systemScope, err := obj.importSystemScope(info.Name)
+		systemScope, err := obj.importSystemScope(info.Name, importedAt)
 		if err != nil {
 			return nil, errwrap.Wrapf(err, "embedded system import of `%s` failed", info.Name)
 		}
@@ -5023,7 +5023,7 @@ func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.
 		// not try to copy them in from disk or it won't succeed.
 		input.Files = []string{} // clear
 
-		embeddedScope, err := obj.importScopeWithParsedInputs(input, newScope, nextVertex)
+		embeddedScope, err := obj.importScopeWithParsedInputs(input, newScope, nextVertex, importedAt)
 		if err != nil {
 			return nil, errwrap.Wrapf(err, "embedded import of `%s` failed", info.Name)
 		}
@@ -5031,7 +5031,7 @@ func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.
 	}
 
 	if info.IsSystem { // system imports are the exact name, eg "fmt"
-		systemScope, err := obj.importSystemScope(info.Name)
+		systemScope, err := obj.importSystemScope(info.Name, importedAt)
 		if err != nil {
 			return nil, errwrap.Wrapf(err, "system import of `%s` failed", info.Name)
 		}
@@ -5055,7 +5055,7 @@ func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.
 		// don't do this collection here, it has moved elsewhere...
 		//obj.importFiles = append(obj.importFiles, importFilePath) // save for CollectFiles
 
-		localScope, err := obj.importScopeWithInputs(importFilePath, scope, nextVertex)
+		localScope, err := obj.importScopeWithInputs(importFilePath, scope, nextVertex, importedAt)
 		if err != nil {
 			return nil, errwrap.Wrapf(err, "local import of `%s` failed", info.Name)
 		}
@@ -5114,7 +5114,7 @@ func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.
 	}
 
 	// takes the full absolute path to the metadata.yaml file
-	remoteScope, err := obj.importScopeWithInputs(importFilePath, scope, nextVertex)
+	remoteScope, err := obj.importScopeWithInputs(importFilePath, scope, nextVertex, importedAt)
 	if err != nil {
 		return nil, errwrap.Wrapf(err, "remote import of `%s` failed", info.Name)
 	}
@@ -5126,7 +5126,7 @@ func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.
 // trivial than expected, because the scope is built from both native mcl code
 // and golang code as well. The native mcl code is compiled in with "embed".
 // TODO: can we memoize?
-func (obj *StmtProg) importSystemScope(name string) (*interfaces.Scope, error) {
+func (obj *StmtProg) importSystemScope(name string, importedAt *interfaces.Textarea) (*interfaces.Scope, error) {
 	// this basically loop through the registeredFuncs and includes
 	// everything that starts with the name prefix and a period, and then
 	// lexes and parses the compiled in code, and adds that on top of the
@@ -5205,8 +5205,12 @@ func (obj *StmtProg) importSystemScope(name string) (*interfaces.Scope, error) {
 		if err != nil {
 			// annotate parse errors with the (embedded) source path
 			// there's no filesystem here so we can't draw a caret!
-			file := &interfaces.SourceFile{Path: p}
-			err = interfaces.HighlightParseError(err, file, obj.data.Logf)
+			file := &interfaces.SourceFile{Path: p, ImportedAt: importedAt}
+			if obj.data.StaticOnly {
+				err = interfaces.ParseErrorAt(err, file)
+			} else {
+				err = interfaces.HighlightParseError(err, file, obj.data.Logf)
+			}
 			return nil, errwrap.Wrapf(err, "could not generate AST from import `%s`", name)
 		}
 		if obj.data.Debug {
@@ -5222,7 +5226,7 @@ func (obj *StmtProg) importSystemScope(name string) (*interfaces.Scope, error) {
 			// This asset is not part of the importing source file,
 			// even though it inherits the importer's compiler context.
 			assetData := *data
-			assetData.Source = &interfaces.SourceFile{Path: p}
+			assetData.Source = &interfaces.SourceFile{Path: p, ImportedAt: importedAt}
 			data = &assetData
 		}
 		if err := ast.Init(data); err != nil {
@@ -5261,7 +5265,7 @@ func (obj *StmtProg) importSystemScope(name string) (*interfaces.Scope, error) {
 		// check for unwanted top-level elements in this module/scope
 		// XXX: add a test case to test for this in our core modules!
 		if err := prog.IsModuleUnsafe(); err != nil {
-			return nil, errwrap.Wrapf(err, "module contains unused statements")
+			return nil, err
 		}
 
 		if !prog.scope.IsEmpty() {
@@ -5299,7 +5303,7 @@ func (obj *StmtProg) importSystemScope(name string) (*interfaces.Scope, error) {
 
 // importScopeWithInputs returns a local or remote scope from an inputs string.
 // The inputs string is the common frontend for a lot of our parsing decisions.
-func (obj *StmtProg) importScopeWithInputs(s string, scope *interfaces.Scope, parentVertex *pgraph.SelfVertex) (*interfaces.Scope, error) {
+func (obj *StmtProg) importScopeWithInputs(s string, scope *interfaces.Scope, parentVertex *pgraph.SelfVertex, importedAt *interfaces.Textarea) (*interfaces.Scope, error) {
 	parse := inputs.ParseInput
 	if obj.data.StaticOnly {
 		parse = inputs.ParseFileInput
@@ -5309,12 +5313,12 @@ func (obj *StmtProg) importScopeWithInputs(s string, scope *interfaces.Scope, pa
 		return nil, errwrap.Wrapf(err, "could not activate an input parser")
 	}
 
-	return obj.importScopeWithParsedInputs(input, scope, parentVertex)
+	return obj.importScopeWithParsedInputs(input, scope, parentVertex, importedAt)
 }
 
 // importScopeWithParsedInputs returns a local or remote scope from an already
 // parsed inputs string which presents as a parsed input struct.
-func (obj *StmtProg) importScopeWithParsedInputs(input *inputs.ParsedInput, scope *interfaces.Scope, parentVertex *pgraph.SelfVertex) (*interfaces.Scope, error) {
+func (obj *StmtProg) importScopeWithParsedInputs(input *inputs.ParsedInput, scope *interfaces.Scope, parentVertex *pgraph.SelfVertex, importedAt *interfaces.Textarea) (*interfaces.Scope, error) {
 	// TODO: rm this old, and incorrect, linear file duplicate checking...
 	// recursion detection (i guess following the imports has to be a dag!)
 	// run recursion detection by checking for duplicates in the seen files
@@ -5342,12 +5346,16 @@ func (obj *StmtProg) importScopeWithParsedInputs(input *inputs.ParsedInput, scop
 	metadata := input.Metadata
 	metadata.Metadata = obj.data.Metadata
 
+	file := &interfaces.SourceFile{FS: input.FS, Path: input.Base + input.Metadata.Main, ImportedAt: importedAt}
+
 	// now run the lexer/parser to do the import
 	ast, err := obj.data.LexParser(reader)
 	if err != nil {
-		// annotate parse errors with a source position byline + caret
-		file := &interfaces.SourceFile{FS: input.FS, Path: input.Base + input.Metadata.Main}
-		err = interfaces.HighlightParseError(err, file, obj.data.Logf)
+		if obj.data.StaticOnly {
+			err = interfaces.ParseErrorAt(err, file)
+		} else {
+			err = interfaces.HighlightParseError(err, file, obj.data.Logf)
+		}
 		return nil, errwrap.Wrapf(err, "could not generate AST from import")
 	}
 	if obj.data.Debug {
@@ -5360,6 +5368,7 @@ func (obj *StmtProg) importScopeWithParsedInputs(input *inputs.ParsedInput, scop
 	data := &interfaces.Data{
 		// TODO: add missing fields here if/when needed
 		Fs:       input.FS,       // formerly: obj.data.Fs,
+		Source:   file,
 		FsURI:    input.FS.URI(), // formerly: obj.data.FsURI,
 		Base:     input.Base,     // new base dir (absolute path)
 		Files:    files,
@@ -5422,7 +5431,7 @@ func (obj *StmtProg) importScopeWithParsedInputs(input *inputs.ParsedInput, scop
 	// check for unwanted top-level elements in this module/scope
 	// XXX: add a test case to test for this in our core modules!
 	if err := prog.IsModuleUnsafe(); err != nil {
-		return nil, errwrap.Wrapf(err, "module contains unused statements")
+		return nil, err
 	}
 
 	// when importing a system scope, we only error if there are zero class,
@@ -5504,7 +5513,11 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 		}
 
 		// run the scope importer...
-		importedScope, err := obj.importScope(result, scope)
+		var importedAt *interfaces.Textarea
+		if obj.data.StaticOnly {
+			importedAt = imp.SourceArea()
+		}
+		importedScope, err := obj.importScope(result, scope, importedAt)
 		if err != nil {
 			obj.data.Logf("import scope `%s` failed", imp.Name)
 			// point the error at the offending import statement
@@ -5618,6 +5631,15 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 		if len(nodes) == 0 {
 			return e
 		}
+		if obj.data.StaticOnly {
+			locations := make([]*interfaces.Textarea, 0, len(nodes))
+			for _, n := range nodes {
+				if located, ok := n.(interface{ SourceArea() *interfaces.Textarea }); ok {
+					locations = append(locations, located.SourceArea())
+				}
+			}
+			return interfaces.ErrorAt(e, locations...)
+		}
 		bylines := make([]string, 0, len(nodes))
 		for _, n := range nodes {
 			d, ok := n.(interfaces.TextDisplayer)
@@ -5720,13 +5742,17 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 
 		capturedScope := loopScope.Copy()
 		if err := stmt.SetScope(capturedScope); err != nil {
+			if obj.data.StaticOnly {
+				return interfaces.HighlightHelper(stmt, obj.data.Logf, err)
+			}
 			return err
 		}
 
 		if bind, ok := x.(*StmtBind); ok {
 			// check for duplicates *in this scope*
 			if _, exists := binds[bind.Ident]; exists {
-				return fmt.Errorf("var `%s` already exists in this scope", bind.Ident)
+				err := fmt.Errorf("var `%s` already exists in this scope", bind.Ident)
+				return interfaces.HighlightHelper(bind, obj.data.Logf, err)
 			}
 
 			binds[bind.Ident] = struct{}{} // mark as found in scope
@@ -5763,7 +5789,8 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 
 			// check for duplicates *in this scope*
 			if exists && !AllowUserDefinedPolyFunc {
-				return fmt.Errorf("func `%s` already exists in this scope", fn.Name)
+				err := fmt.Errorf("func `%s` already exists in this scope", fn.Name)
+				return interfaces.HighlightHelper(fn, obj.data.Logf, err)
 			}
 
 			count := 1 // XXX: number of overloaded definitions of the same name (get from ordering eventually)
@@ -5833,7 +5860,8 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 		if class, ok := x.(*StmtClass); ok {
 			// check for duplicates *in this scope*
 			if _, exists := classes[class.Name]; exists {
-				return fmt.Errorf("class `%s` already exists in this scope", class.Name)
+				err := fmt.Errorf("class `%s` already exists in this scope", class.Name)
+				return interfaces.HighlightHelper(class, obj.data.Logf, err)
 			}
 
 			classes[class.Name] = struct{}{} // mark as found in scope
@@ -5870,7 +5898,8 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 			// deal with alias duplicates and * includes and so on...
 			if _, exists := aliases[alias]; exists {
 				// TODO: track separately to give a better error message here
-				return fmt.Errorf("import/include alias `%s` already exists in this scope", alias)
+				err := fmt.Errorf("import/include alias `%s` already exists in this scope", alias)
+				return interfaces.HighlightHelper(include, obj.data.Logf, err)
 			}
 
 			if include.class == nil {
@@ -5999,6 +6028,9 @@ func (obj *StmtProg) TypeCheck() ([]*interfaces.UnificationInvariant, error) {
 
 		invars, err := x.TypeCheck()
 		if err != nil {
+			if obj.data.StaticOnly {
+				return nil, interfaces.HighlightHelper(x, obj.data.Logf, err)
+			}
 			return nil, err
 		}
 		invariants = append(invariants, invars...)
@@ -6223,7 +6255,7 @@ func (obj *StmtProg) IsModuleUnsafe() error { // TODO: rename this function?
 			// all of these are safe
 		default:
 			// something else unsafe (unused)
-			err := fmt.Errorf("found stmt: %s", x.String())
+			err := fmt.Errorf("module contains unused statements: found stmt: %s", x.String())
 			// Point the error at the offending statement inside the
 			// imported module, so the root cause is pinpointed there
 			// (the import site itself is located by the caller).
@@ -6675,6 +6707,10 @@ type StmtInclude struct {
 	data  *interfaces.Data
 	scope *interfaces.Scope
 
+	// Scope of the instantiated parameter bindings, before entering the body.
+	// Retained only by the static compiler.
+	argScope *interfaces.Scope
+
 	class *StmtClass   // copy of class that we're using
 	orig  *StmtInclude // original pointer to this
 
@@ -6897,7 +6933,7 @@ func (obj *StmtInclude) SetScope(scope *interfaces.Scope) error {
 
 	stmt, exists := scope.Classes[obj.Name]
 	if !exists {
-		if obj.data.Debug || true { // TODO: leave this on permanently?
+		if obj.data.Debug || !obj.data.StaticOnly {
 			classScopeFeedback(scope, obj.data.Logf)
 		}
 		err := fmt.Errorf("class `%s` does not exist in this scope", obj.Name)
@@ -6963,6 +6999,9 @@ func (obj *StmtInclude) SetScope(scope *interfaces.Scope) error {
 	// We start with the scope that the class had, and we augment it with
 	// our parameterized arg variables, which will be needed in that scope.
 	newScope := obj.class.scope.Copy()
+	if obj.data.StaticOnly {
+		obj.argScope = newScope
+	}
 
 	if obj.scope.Iterated { // Sam says NOT obj.class.scope
 		obj.argsEnvKeys = make([]*ExprIterated, len(obj.class.Args)) // or just append() in loop below...
@@ -7047,7 +7086,7 @@ func (obj *StmtInclude) TypeCheck() ([]*interfaces.UnificationInvariant, error) 
 		// Don't call x.Check here!
 		typ, invars, err := x.Infer()
 		if err != nil {
-			return nil, err
+			return nil, interfaces.HighlightHelper(x, obj.data.Logf, err)
 		}
 		invariants = append(invariants, invars...)
 
@@ -7057,7 +7096,7 @@ func (obj *StmtInclude) TypeCheck() ([]*interfaces.UnificationInvariant, error) 
 		// add invariants between the args and the class
 		if typExpr := obj.class.Args[i].Type; typExpr != nil {
 			invar := &interfaces.UnificationInvariant{
-				Node:   obj,
+				Node:   x,
 				Expr:   x,
 				Expect: typExpr, // type of arg
 				Actual: typ,
@@ -10670,10 +10709,10 @@ func (obj *ExprCall) SetScope(scope *interfaces.Scope, sctx map[string]interface
 		} else {
 			f, exists := obj.scope.Variables[obj.Name]
 			if !exists {
-				if obj.data.Debug || true { // TODO: leave this on permanently?
+				if obj.data.Debug || !obj.data.StaticOnly {
 					lambdaScopeFeedback(obj.scope, obj.data.Logf)
 				}
-				err := fmt.Errorf("lambda `$%s` does not exist in this scope", prefixedName)
+				err := fmt.Errorf("lambda `%s` does not exist in this scope", prefixedName)
 				return interfaces.HighlightHelper(obj, obj.data.Logf, err)
 			}
 			target = f
@@ -10687,7 +10726,7 @@ func (obj *ExprCall) SetScope(scope *interfaces.Scope, sctx map[string]interface
 		prefixedName = obj.Name
 		f, exists := obj.scope.Functions[obj.Name]
 		if !exists {
-			if obj.data.Debug || true { // TODO: leave this on permanently?
+			if obj.data.Debug || !obj.data.StaticOnly {
 				functionScopeFeedback(obj.scope, obj.data.Logf)
 			}
 			err := fmt.Errorf("func `%s` does not exist in this scope", prefixedName)
@@ -11004,7 +11043,15 @@ func (obj *ExprCall) Infer() (*types.Type, []*interfaces.UnificationInvariant, e
 	// We run this Check for all cases. (So refactor it to here.)
 	invars, err := obj.expr.Check(typFunc)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, interfaces.HighlightHelper(obj, obj.data.Logf, err)
+	}
+	// When the callee's signature cannot satisfy the call, the use is the
+	// actionable location. Leave constraints within the definition alone.
+	for i := len(invars) - 1; i >= 0; i-- {
+		if invar := invars[i]; invar.Expr == obj.expr && invar.Expect == typFunc {
+			invar.Node = obj
+			break
+		}
 	}
 	invariants = append(invariants, invars...)
 
@@ -11039,7 +11086,7 @@ func (obj *ExprCall) Infer() (*types.Type, []*interfaces.UnificationInvariant, e
 		} else if ok {
 			partialType, partialValues, err := obj.getPartials(exprFunc)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, interfaces.HighlightHelper(obj, obj.data.Logf, err)
 			}
 
 			// We just run the Infer() method of the ExprFunc if it
@@ -11539,7 +11586,7 @@ func (obj *ExprVar) SetScope(scope *interfaces.Scope, sctx map[string]interfaces
 
 	target, exists := obj.scope.Variables[obj.Name]
 	if !exists {
-		if obj.data.Debug || true { // TODO: leave this on permanently?
+		if obj.data.Debug || !obj.data.StaticOnly {
 			variableScopeFeedback(obj.scope, obj.data.Logf)
 		}
 		err := fmt.Errorf("var `$%s` does not exist in this scope", obj.Name)

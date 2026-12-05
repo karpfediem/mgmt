@@ -175,7 +175,18 @@ func TestServeWorkspaceTrace(t *testing.T) {
 						t.Fatalf("invalid edit diagnostics: %+v", diagnostics)
 					}
 				} else if len(diagnostics) != 0 {
-					t.Fatalf("expected no syntax diagnostics: %+v", diagnostics)
+					t.Fatalf("expected no diagnostics: %+v", diagnostics)
+				}
+				switch step.name {
+				case "invalid edit":
+					importer := checkDiagnostics(t, receive(t), mainURI, "1")
+					if len(importer) != 1 || importer[0].Range.Start.Line != 0 {
+						t.Fatalf("expected dependency error at the import: %+v", importer)
+					}
+				case "repair":
+					if importer := checkDiagnostics(t, receive(t), mainURI, "1"); len(importer) != 0 {
+						t.Fatalf("expected repaired dependency to clear importer diagnostics: %+v", importer)
+					}
 				}
 			} else {
 				// The previous response has already arrived. No LSP notification
@@ -248,6 +259,36 @@ func TestServeWorkspaceTrace(t *testing.T) {
 		t.Fatalf("shutdown: %+v", reply)
 	}
 	send(t, `{"jsonrpc":"2.0","method":"exit"}`)
+}
+
+func TestServeWorkspaceDependencyDiagnosticIsNotDuplicated(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	main, dep := workspaceTestURI(f.main), workspaceTestURI(f.dep)
+	send, receive := serveWorkspaceTrace(t)
+	send(t, f.initialize())
+	if reply := receive(t); string(reply.ID) != `"init"` || reply.Error != nil {
+		t.Fatalf("initialize: %+v", reply)
+	}
+	send(t, workspaceInitialized)
+	send(t, openReferenceDocument(main, 1, workspaceMain))
+	if got := checkDiagnostics(t, receive(t), main, "1"); len(got) != 0 {
+		t.Fatalf("unexpected importer diagnostics: %+v", got)
+	}
+	send(t, openReferenceDocument(dep, 1, workspaceDepSaved))
+	if got := checkDiagnostics(t, receive(t), dep, "1"); len(got) != 0 {
+		t.Fatalf("unexpected dependency diagnostics: %+v", got)
+	}
+
+	send(t, changeReferenceDocument(dep, 2, "$value = $missing\n"))
+	got := checkDiagnostics(t, receive(t), dep, "2")
+	want := sourceRange{Start: position{0, 9}, End: position{0, 17}}
+	if len(got) != 1 || got[0].Range != want || !strings.Contains(got[0].Message, "$missing") {
+		t.Fatalf("expected one primary diagnostic at the missing variable: %+v", got)
+	}
+	if got := checkDiagnostics(t, receive(t), main, "1"); len(got) != 1 || got[0].Range.Start.Line != 0 ||
+		!strings.Contains(got[0].Message, "$missing") {
+		t.Fatalf("expected the importer to retain its import-anchored diagnostic: %+v", got)
+	}
 }
 
 func TestServeWorkspaceFindReferences(t *testing.T) {

@@ -106,34 +106,8 @@ func (i *workspaceIndex) candidates(ctx context.Context, roots []string, overlay
 		return nil
 	}
 	defer root.Close()
-	if i.root != root.Name() {
-		i.saved = nil
-		i.open = nil
-		i.root = root.Name()
-	}
-	w := &workspaceInputs{
-		ctx:          ctx,
-		root:         root,
-		overlay:      overlay,
-		ambiguous:    ambiguous,
-		previous:     i.saved,
-		saved:        make(map[string]workspaceSavedInput),
-		previousOpen: i.open,
-		open:         make(map[string]*workspaceSyntax),
-		stats:        make(map[string]workspacePathInfo),
-		parsed:       make(map[string]*workspaceSyntax),
-		sources:      make(map[string]string),
-		blocked:      make(map[string]bool),
-		oversized:    make(map[string]bool),
-		remaining:    workspaceMaxSourceBytes,
-	}
-	g := &workspaceGraph{
-		workspaceInputs: w,
-		modules:         filepath.Join(root.Name(), interfaces.ModuleDirectory) + string(filepath.Separator),
-		states:          make(map[workspaceProgramKey]*workspaceProgram),
-		active:          make(map[string]bool),
-		byFile:          make(map[string][]*workspaceProgram),
-	}
+	w := i.inputs(ctx, "", root, overlay, ambiguous)
+	g := newWorkspaceGraph(w)
 
 	// Always consider the query source (even when it lives in an excluded
 	// directory, or the inventory hits its limit).
@@ -247,6 +221,16 @@ type workspaceGraph struct {
 	active  map[string]bool
 	byFile  map[string][]*workspaceProgram
 	plain   interfaces.Metadata // single-file input: no implicit module path
+}
+
+func newWorkspaceGraph(w *workspaceInputs) *workspaceGraph {
+	return &workspaceGraph{
+		workspaceInputs: w,
+		modules:         filepath.Join(w.rootPath, interfaces.ModuleDirectory) + string(filepath.Separator),
+		states:          make(map[workspaceProgramKey]*workspaceProgram),
+		active:          make(map[string]bool),
+		byFile:          make(map[string][]*workspaceProgram),
+	}
 }
 
 func (g *workspaceGraph) addEntry(input string) {

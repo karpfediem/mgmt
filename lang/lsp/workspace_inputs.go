@@ -71,6 +71,7 @@ type workspacePathInfo struct {
 
 type workspaceInputs struct {
 	ctx              context.Context
+	rootPath         string
 	root             *os.Root
 	overlay          map[string]string
 	ambiguous        map[string]bool
@@ -89,7 +90,17 @@ type workspaceInputs struct {
 }
 
 func workspacePathWithin(root, name string) bool {
-	return filepath.IsAbs(name) && strings.HasPrefix(name, root+string(filepath.Separator)) && !strings.ContainsRune(name, 0)
+	root = filepath.Clean(root)
+	return filepath.IsAbs(root) && filepath.IsAbs(name) && name != root &&
+		filepath.Clean(name) == name && !strings.ContainsRune(name, 0) &&
+		strings.HasPrefix(name, workspaceRootPrefix(root))
+}
+
+func workspaceRootPrefix(root string) string {
+	if strings.HasSuffix(root, string(filepath.Separator)) {
+		return root
+	}
+	return root + string(filepath.Separator)
 }
 
 func workspaceSourceName(name string) bool {
@@ -125,6 +136,36 @@ func openDiscoveryRoot(roots []string, target string) *os.Root {
 	return nil
 }
 
+// inputs takes a fresh bounded view of the inputs encountered by one graph.
+// Without a disk handle, the view can only contain open editor buffers.
+func (i *workspaceIndex) inputs(ctx context.Context, rootPath string, root *os.Root, overlay map[string]string, ambiguous map[string]bool) *workspaceInputs {
+	if root != nil {
+		rootPath = root.Name()
+	}
+	rootPath = filepath.Clean(rootPath)
+	if i.root != rootPath {
+		i.saved, i.open = nil, nil
+		i.root = rootPath
+	}
+	return &workspaceInputs{
+		ctx:          ctx,
+		rootPath:     rootPath,
+		root:         root,
+		overlay:      overlay,
+		ambiguous:    ambiguous,
+		previous:     i.saved,
+		saved:        make(map[string]workspaceSavedInput),
+		previousOpen: i.open,
+		open:         make(map[string]*workspaceSyntax),
+		stats:        make(map[string]workspacePathInfo),
+		parsed:       make(map[string]*workspaceSyntax),
+		sources:      make(map[string]string),
+		blocked:      make(map[string]bool),
+		oversized:    make(map[string]bool),
+		remaining:    workspaceMaxSourceBytes,
+	}
+}
+
 // Check the explicitly requested root and its ancestors without accepting a
 // symlink as a name for a different workspace.
 func statDiscoveryRoot(name string) (fs.FileInfo, error) {
@@ -141,7 +182,7 @@ func statDiscoveryRoot(name string) (fs.FileInfo, error) {
 }
 
 func (w *workspaceInputs) relative(name string) string {
-	return strings.TrimPrefix(name, w.root.Name()+string(filepath.Separator))
+	return strings.TrimPrefix(name, workspaceRootPrefix(w.rootPath))
 }
 
 func (w *workspaceInputs) stat(name string) (fs.FileInfo, error) {
@@ -151,8 +192,11 @@ func (w *workspaceInputs) stat(name string) (fs.FileInfo, error) {
 	if err := w.ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !workspacePathWithin(w.root.Name(), name) {
+	if !workspacePathWithin(w.rootPath, name) {
 		return nil, fs.ErrPermission
+	}
+	if w.root == nil {
+		return nil, fs.ErrNotExist
 	}
 	if len(w.stats) >= workspaceMaxProbes {
 		w.incomplete = true
@@ -160,7 +204,7 @@ func (w *workspaceInputs) stat(name string) (fs.FileInfo, error) {
 	}
 
 	var p workspacePathInfo
-	if parent := filepath.Dir(name); parent != w.root.Name() {
+	if parent := filepath.Dir(name); parent != w.rootPath {
 		info, err := w.stat(parent)
 		if err == nil && !info.IsDir() {
 			err = fs.ErrPermission
@@ -175,7 +219,7 @@ func (w *workspaceInputs) stat(name string) (fs.FileInfo, error) {
 }
 
 func (w *workspaceInputs) read(name string) *workspaceSyntax {
-	if !workspacePathWithin(w.root.Name(), name) || !workspaceSourceName(name) {
+	if !workspacePathWithin(w.rootPath, name) || !workspaceSourceName(name) {
 		return nil
 	}
 	if file, ok := w.parsed[name]; ok {
@@ -295,8 +339,8 @@ func (w *workspaceInputs) walk(limit int) []string {
 		name string
 		info fs.FileInfo
 	}
-	queue := []directory{{name: w.root.Name()}}
-	modules := filepath.Join(w.root.Name(), interfaces.ModuleDirectory)
+	queue := []directory{{name: w.rootPath}}
+	modules := filepath.Join(w.rootPath, interfaces.ModuleDirectory)
 	var entries []string
 	remaining := limit
 	for len(queue) > 0 && remaining > 0 && !w.incomplete && w.ctx.Err() == nil {
@@ -329,7 +373,7 @@ func (w *workspaceInputs) walk(limit int) []string {
 
 func (w *workspaceInputs) walkDirectory(name string, expected fs.FileInfo, remaining *int, visit func(string, fs.DirEntry)) {
 	rel := "."
-	if name != w.root.Name() {
+	if name != w.rootPath {
 		rel = w.relative(name)
 	}
 	f, err := w.root.OpenFile(rel, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)

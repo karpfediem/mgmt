@@ -143,14 +143,7 @@ func (obj *FastInvariantSolver) Solve(ctx context.Context, data *unification.Dat
 				obj.Logf("not set: %v\n", x.Node)
 				return nil, errwrap.Wrapf(err, "unify error with: %s", x.Expr)
 			}
-			if highlight := displayer.HighlightText(); highlight != "" {
-				obj.Logf("%s: %s", err.Error(), highlight)
-			}
-			return nil, fmt.Errorf("%s: %s", err.Error(), displayer.Byline())
-
-			// XXX: when we have fully populated all the position
-			// information, we could replace the above code with:
-			//return nil, interfaces.HighlightHelper(x.Node, obj.Logf, err)
+			return nil, interfaces.HighlightHelper(displayer, obj.Logf, err)
 		}
 		if obj.Debug {
 			e1, e2 := unificationUtil.Extract(x.Expect), unificationUtil.Extract(x.Actual)

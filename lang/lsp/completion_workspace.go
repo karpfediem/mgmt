@@ -65,26 +65,8 @@ func (w *completionWorkspace) open() bool {
 		return false
 	}
 	snapshot := w.server.snapshot()
-	w.graph = &workspaceGraph{
-		workspaceInputs: &workspaceInputs{
-			ctx:       w.ctx,
-			root:      root,
-			overlay:   snapshot.files,
-			ambiguous: snapshot.ambiguous,
-			saved:     make(map[string]workspaceSavedInput),
-			open:      make(map[string]*workspaceSyntax),
-			stats:     make(map[string]workspacePathInfo),
-			parsed:    make(map[string]*workspaceSyntax),
-			sources:   make(map[string]string),
-			blocked:   make(map[string]bool),
-			oversized: make(map[string]bool),
-			remaining: workspaceMaxSourceBytes,
-		},
-		modules: filepath.Join(root.Name(), interfaces.ModuleDirectory) + string(filepath.Separator),
-		states:  make(map[workspaceProgramKey]*workspaceProgram),
-		active:  make(map[string]bool),
-		byFile:  make(map[string][]*workspaceProgram),
-	}
+	var index workspaceIndex
+	w.graph = newWorkspaceGraph(index.inputs(w.ctx, "", root, snapshot.files, snapshot.ambiguous))
 	return true
 }
 
@@ -116,7 +98,7 @@ func (w *completionWorkspace) importScope(imp *interfaces.ImportData) (variables
 		return analysis.NewWorkspaceSnapshot("/", snapshot.files, snapshot.ambiguous).CompletionImportScope(w.ctx, w.entry, metadataPath, imp.Name)
 	}
 	g := w.graph
-	root := g.root.Name()
+	root := g.rootPath
 	metadataPath, metadata := w.metadata(root, func(name string) *interfaces.Metadata {
 		if source := g.read(name); source != nil {
 			return source.metadata
@@ -219,7 +201,7 @@ func (w *completionWorkspace) importPaths(o *completionItems) {
 	snapshot := w.server.snapshot()
 	if w.open() {
 		g := w.graph
-		root := g.root.Name()
+		root := g.rootPath
 		if dir != root && !workspacePathWithin(root, dir) {
 			return
 		}

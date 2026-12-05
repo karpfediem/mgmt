@@ -61,6 +61,8 @@ type Textarea struct {
 
 	// logf is a logger which should be used.
 	logf func(format string, v ...interface{})
+	// staticOnly skips reading or printing the source snippet in editor analysis.
+	staticOnly bool
 
 	// file is the source file where this text area exists. It knows about
 	// the filesystem it came from, and not only the path, because that is
@@ -89,6 +91,7 @@ func (obj *Textarea) SetTextarea(t Textarea) {
 func (obj *Textarea) Setup(data *Data) {
 	obj.debug = data.Debug
 	obj.logf = data.Logf
+	obj.staticOnly = data.StaticOnly
 	obj.file = data.SourceFile()
 }
 
@@ -96,6 +99,9 @@ func (obj *Textarea) Setup(data *Data) {
 func (obj *Textarea) IsSet() bool {
 	return obj.isSet
 }
+
+// SourceArea returns the source position carried by a node embedding Textarea.
+func (obj *Textarea) SourceArea() *Textarea { return obj }
 
 // Locate is used by the parser to store the token positions in AST nodes. The
 // path will be filled during AST node initialization usually, because the
@@ -228,11 +234,41 @@ func (obj *Textarea) HighlightText() string {
 	return result.String()
 }
 
+// SourceError retains the compiler locations of a failure without formatting
+// or reading the corresponding sources. The first location is the primary one.
+type SourceError struct {
+	Err       error
+	Locations []*Textarea
+}
+
+func (e *SourceError) Error() string { return e.Err.Error() }
+func (e *SourceError) Unwrap() error { return e.Err }
+
+// ErrorAt attaches source positions to err. Unset positions are ignored.
+func ErrorAt(err error, locations ...*Textarea) error {
+	if err == nil {
+		return nil
+	}
+	var valid []*Textarea
+	for _, location := range locations {
+		if location != nil && location.IsSet() {
+			valid = append(valid, location)
+		}
+	}
+	if len(valid) == 0 {
+		return err
+	}
+	return &SourceError{Err: err, Locations: valid}
+}
+
 // HighlightHelper gives the user better file/line number feedback. Node can be
 // a Node or a Func.
 func HighlightHelper(node interface{}, logf func(format string, v ...interface{}), err error) error {
-	type isSetChecker interface {
-		IsSet() bool
+	if located, ok := node.(interface{ SourceArea() *Textarea }); ok {
+		area := located.SourceArea()
+		if area.staticOnly {
+			return ErrorAt(err, area)
+		}
 	}
 	if checker, ok := node.(TextareaHasIsSet); ok && !checker.IsSet() {
 		return err
@@ -246,8 +282,7 @@ func HighlightHelper(node interface{}, logf func(format string, v ...interface{}
 	if highlight := displayer.HighlightText(); highlight != "" {
 		logf("%s: %s", err.Error(), highlight)
 	}
-	//return errwrap.Wrapf(err, "%s", displayer.Byline()) // alternate
-	return fmt.Errorf("%s: %s", err.Error(), displayer.Byline())
+	return fmt.Errorf("%w: %s", err, displayer.Byline())
 }
 
 // PositionedError is implemented by errors that know the source position where
@@ -266,23 +301,33 @@ type PositionedError interface {
 // is returned unchanged. The logf is used to emit the multi-line caret snippet;
 // the returned error carries the single-line byline.
 func HighlightParseError(err error, file *SourceFile, logf func(format string, v ...interface{})) error {
-	e, ok := err.(PositionedError)
-	if !ok {
-		return err // no position info, leave it alone
+	ta := parseErrorArea(err, file)
+	if ta == nil {
+		return err
 	}
 	if logf == nil {
 		logf = func(string, ...interface{}) {}
 	}
 
-	// Build a Textarea pointing at the error position so we can reuse the
-	// existing highlight machinery. We only have a single point, so we
-	// highlight one character to produce a caret.
+	return HighlightHelper(ta, logf, err)
+}
+
+// ParseErrorAt attaches parser coordinates to a source file without reading it.
+func ParseErrorAt(err error, file *SourceFile) error {
+	return ErrorAt(err, parseErrorArea(err, file))
+}
+
+func parseErrorArea(err error, file *SourceFile) *Textarea {
+	e, ok := err.(PositionedError)
+	if !ok {
+		return nil
+	}
+	// The parser reports a point, so select one source character if present.
 	row, col := e.ErrorPos()
 	ta := &Textarea{}
 	ta.SetSourceFile(file)
 	ta.Locate(row, col, row, col+1)
-
-	return HighlightHelper(ta, logf, err)
+	return ta
 }
 
 // TextareaSettable is implemented by functions that can receive source position

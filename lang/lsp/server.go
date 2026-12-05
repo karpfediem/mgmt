@@ -58,6 +58,8 @@ type message struct {
 	ID      json.RawMessage `json:"id"`
 	Method  *string         `json:"method"`
 	Params  json.RawMessage `json:"params"`
+	Result  json.RawMessage `json:"result"`
+	Error   json.RawMessage `json:"error"`
 }
 
 type response struct {
@@ -75,6 +77,7 @@ type responseError struct {
 type syncOptions struct {
 	OpenClose bool `json:"openClose"`
 	Change    int  `json:"change"`
+	Save      bool `json:"save"`
 }
 
 type textEdit struct {
@@ -117,9 +120,15 @@ type initializeParams struct {
 			WorkspaceEdit struct {
 				DocumentChanges bool `json:"documentChanges"`
 			} `json:"workspaceEdit"`
+			DidChangeWatchedFiles struct {
+				DynamicRegistration bool `json:"dynamicRegistration"`
+			} `json:"didChangeWatchedFiles"`
 		} `json:"workspace"`
 		TextDocument struct {
 			SemanticTokens *semanticTokensClientCapabilities `json:"semanticTokens"`
+			PublishDiagnostics struct {
+				RelatedInformation bool `json:"relatedInformation"`
+			} `json:"publishDiagnostics"`
 		} `json:"textDocument"`
 	} `json:"capabilities"`
 }
@@ -134,6 +143,9 @@ type openDocument struct {
 	path         string
 	text         string
 	version      int32
+	syntax       []diagnostic
+	diagnostics  diagnosticCheck
+	published    []diagnostic
 	semanticData []uint32
 	metaFields   []parser.ResourceMetaSpan
 }
@@ -159,6 +171,9 @@ type server struct {
 	references            *referenceSnapshot
 	roots                 []string
 	workspace             workspaceIndex
+	diagnosticInputs      workspaceIndex
+	diagnosticRelated     bool
+	watchWorkspaceFiles   bool
 	semanticTokens        *semanticTokensOptions
 	renameDocumentChanges bool
 }
@@ -204,7 +219,15 @@ func (s *server) handle(ctx context.Context, body []byte) (bool, error) {
 		}
 		return false, s.fail(nil, codeInvalidRequest, "Invalid Request")
 	}
-	if msg.JSONRPC != jsonRPCVersion || msg.Method == nil || !validID(msg.ID) {
+	if msg.JSONRPC != jsonRPCVersion || !validID(msg.ID) {
+		return false, s.fail(nil, codeInvalidRequest, "Invalid Request")
+	}
+	if msg.Method == nil {
+		if len(msg.ID) != 0 && (len(msg.Result) != 0) != (len(msg.Error) != 0) {
+			// Client responses (including to watcher registration) do not
+			// require a further response from the server.
+			return false, nil
+		}
 		return false, s.fail(nil, codeInvalidRequest, "Invalid Request")
 	}
 	if len(msg.ID) != 0 {
@@ -219,7 +242,7 @@ func (s *server) handle(ctx context.Context, body []byte) (bool, error) {
 	if s.state != initialized {
 		return false, nil
 	}
-	return false, s.notify(*msg.Method, msg.Params)
+	return false, s.notify(ctx, *msg.Method, msg.Params)
 }
 
 // IDs are already validated JSON values. Keep their original representation
@@ -253,6 +276,8 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 		}
 		s.semanticTokens = negotiateSemanticTokens(p.Capabilities.TextDocument.SemanticTokens)
 		s.renameDocumentChanges = p.Capabilities.Workspace.WorkspaceEdit.DocumentChanges
+		s.diagnosticRelated = p.Capabilities.TextDocument.PublishDiagnostics.RelatedInformation
+		s.watchWorkspaceFiles = p.Capabilities.Workspace.DidChangeWatchedFiles.DynamicRegistration
 		result := struct {
 			Capabilities capabilities `json:"capabilities"`
 			ServerInfo   serverInfo   `json:"serverInfo"`
@@ -261,7 +286,7 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 				// LSP requires clients to support UTF-16, even when it is
 				// not listed in general.positionEncodings.
 				PositionEncoding:       "utf-16",
-				TextDocumentSync:       syncOptions{OpenClose: true, Change: 1}, // Full sync.
+				TextDocumentSync:       syncOptions{OpenClose: true, Change: 1, Save: true}, // Full sync.
 				DefinitionProvider:     true,
 				HoverProvider:          true,
 				ReferencesProvider:     true,
@@ -355,8 +380,15 @@ func (s *server) fail(id json.RawMessage, code int, message string) error {
 	})
 }
 
-func (s *server) notify(method string, params json.RawMessage) error {
+func (s *server) notify(ctx context.Context, method string, params json.RawMessage) error {
 	switch method {
+	case "initialized":
+		if s.watchWorkspaceFiles {
+			s.watchWorkspaceFiles = false
+			return s.registerWorkspaceWatchers()
+		}
+		return nil
+
 	case "textDocument/didOpen":
 		var p struct {
 			TextDocument document `json:"textDocument"`
@@ -371,7 +403,7 @@ func (s *server) notify(method string, params json.RawMessage) error {
 		if prev, open := s.documents[doc.URI]; open && *doc.Version <= prev.version {
 			return nil
 		}
-		return s.updateDocument(doc.URI, openDocument{path: inputPath(doc.URI), text: *doc.Text, version: *doc.Version})
+		return s.updateDocument(ctx, doc.URI, openDocument{path: inputPath(doc.URI), text: *doc.Text, version: *doc.Version})
 
 	case "textDocument/didChange":
 		var p struct {
@@ -392,7 +424,7 @@ func (s *server) notify(method string, params json.RawMessage) error {
 			}
 		}
 		prev.text, prev.version = *p.ContentChanges[len(p.ContentChanges)-1].Text, *doc.Version
-		return s.updateDocument(doc.URI, prev)
+		return s.updateDocument(ctx, doc.URI, prev)
 
 	case "textDocument/didClose":
 		var p struct {
@@ -402,27 +434,77 @@ func (s *server) notify(method string, params json.RawMessage) error {
 			return nil
 		}
 		uri := p.TextDocument.URI
-		if _, open := s.documents[uri]; !open {
+		doc, open := s.documents[uri]
+		if !open {
 			return nil
 		}
 		delete(s.documents, uri)
 		s.references = nil
-		return s.publish(uri, nil, nil)
+		if err := s.publish(uri, nil, nil); err != nil {
+			return err
+		}
+		if doc.path == "" {
+			return nil
+		}
+		return s.refreshDiagnostics(ctx, "", map[string]struct{}{doc.path: {}})
+
+	case "textDocument/didSave":
+		var p struct {
+			TextDocument document `json:"textDocument"`
+		}
+		if json.Unmarshal(params, &p) != nil {
+			return nil
+		}
+		if path := inputPath(p.TextDocument.URI); path != "" {
+			return s.refreshDiagnostics(ctx, "", map[string]struct{}{path: {}})
+		}
+		return nil
+
+	case "workspace/didChangeWatchedFiles":
+		var p struct {
+			Changes []struct {
+				URI string `json:"uri"`
+			} `json:"changes"`
+		}
+		if json.Unmarshal(params, &p) != nil {
+			return nil
+		}
+		paths := make(map[string]struct{}, len(p.Changes))
+		for _, change := range p.Changes {
+			if path := inputPath(change.URI); path != "" {
+				paths[path] = struct{}{}
+			}
+		}
+		if len(paths) == 0 {
+			return nil
+		}
+		return s.refreshDiagnostics(ctx, "", paths)
 
 	default:
 		return nil // Unknown notifications have no response.
 	}
 }
 
-func (s *server) updateDocument(uri string, doc openDocument) error {
-	diagnostics, tokens, metaFields := analyzeInput(doc.path, doc.text, s.semanticTokens != nil)
-	doc.metaFields = metaFields
+func (s *server) updateDocument(ctx context.Context, uri string, doc openDocument) error {
+	if prev, open := s.documents[uri]; open && prev.text == doc.text {
+		prev.version = doc.version
+		s.documents[uri] = prev
+		return s.publish(uri, &prev.version, prev.published)
+	}
+	var tokens []parser.TokenSpan
+	doc.syntax, tokens, doc.metaFields = analyzeInput(doc.path, doc.text, s.semanticTokens != nil)
 	if s.semanticTokens != nil {
 		doc.semanticData = s.semanticTokens.encode(doc.text, tokens)
 	}
+	if doc.path == "" {
+		doc.published = doc.syntax
+	}
 	s.documents[uri] = doc
 	s.references = nil
-	return s.publish(uri, &doc.version, diagnostics)
+	if doc.path == "" {
+		return s.publish(uri, &doc.version, doc.syntax)
+	}
+	return s.refreshDiagnostics(ctx, uri, map[string]struct{}{doc.path: {}})
 }
 
 func (s *server) publish(uri string, version *int32, diagnostics []diagnostic) error {

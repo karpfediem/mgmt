@@ -689,6 +689,10 @@ type SourceFile struct {
 
 	// Path is the absolute path of this file within the above filesystem.
 	Path string
+
+	// ImportedAt is the importing statement's position in static analysis.
+	// Its source file links to the preceding import, if any.
+	ImportedAt *Textarea
 }
 
 // String returns a friendly representation of this source file. This is the

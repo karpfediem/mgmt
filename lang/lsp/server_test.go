@@ -89,6 +89,7 @@ func TestServeLifecycle(t *testing.T) {
 			TextDocumentSync       struct {
 				OpenClose bool `json:"openClose"`
 				Change    int  `json:"change"`
+				Save      bool `json:"save"`
 			} `json:"textDocumentSync"`
 		} `json:"capabilities"`
 		ServerInfo struct {
@@ -102,7 +103,7 @@ func TestServeLifecycle(t *testing.T) {
 	if string(replies[1].ID) != `"setup"` || init.ServerInfo.Name != "mgmt" || init.ServerInfo.Version != "test-build" ||
 		init.Capabilities.PositionEncoding != "utf-16" || init.Capabilities.CompletionProvider == nil ||
 		!init.Capabilities.DocumentFormatting || init.Capabilities.RenameProvider == nil || !init.Capabilities.RenameProvider.PrepareProvider ||
-		!init.Capabilities.TextDocumentSync.OpenClose || init.Capabilities.TextDocumentSync.Change != 1 ||
+		!init.Capabilities.TextDocumentSync.OpenClose || init.Capabilities.TextDocumentSync.Change != 1 || !init.Capabilities.TextDocumentSync.Save ||
 		!init.Capabilities.DefinitionProvider || !init.Capabilities.ReferencesProvider || !init.Capabilities.HoverProvider ||
 		init.Capabilities.SemanticTokensProvider != nil {
 		t.Fatalf("unexpected initialize response: %+v", replies[1])
@@ -117,7 +118,7 @@ func TestServeLifecycle(t *testing.T) {
 		t.Fatalf("unexpected open diagnostics: %+v", open)
 	}
 	if fixed := checkDiagnostics(t, replies[3], "untitled:MCL", "2"); len(fixed) != 0 {
-		t.Fatalf("valid program should clear diagnostics: %+v", fixed)
+		t.Fatalf("untitled buffer should clear its syntax diagnostics without a compiler input: %+v", fixed)
 	}
 	if broken := checkDiagnostics(t, replies[4], "untitled:MCL", "3"); len(broken) != 1 {
 		t.Fatalf("invalid edit should publish a diagnostic: %+v", broken)
@@ -498,6 +499,70 @@ func TestServeRejectsMalformedMessages(t *testing.T) {
 	checkRPCError(t, replies[3], "1", -32602)
 	if string(replies[4].ID) != "2" || replies[4].Error != nil || len(replies[4].Result) == 0 {
 		t.Fatalf("valid request should succeed after invalid messages: %+v", replies[4])
+	}
+}
+
+func TestServeWatchSavedDependencies(t *testing.T) {
+	for _, supported := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dynamic registration=%t", supported), func(t *testing.T) {
+			f := newWorkspaceFixture(t)
+			main, dep := workspaceTestURI(f.main), workspaceTestURI(f.dep)
+			send, receive := serveWorkspaceTrace(t)
+			send(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"rootUri":%q,"capabilities":{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":%t}}}}}`, workspaceTestURI(f.root), supported))
+			if reply := receive(t); string(reply.ID) != `"init"` || reply.Error != nil {
+				t.Fatalf("initialize: %+v", reply)
+			}
+			send(t, workspaceInitialized)
+			if supported {
+				request := receive(t)
+				if request.Method != "client/registerCapability" || len(request.ID) == 0 {
+					t.Fatalf("expected a file watcher registration request, got %+v", request)
+				}
+				var params struct {
+					Registrations []struct {
+						Method          string `json:"method"`
+						RegisterOptions struct {
+							Watchers []struct {
+								GlobPattern string `json:"globPattern"`
+							} `json:"watchers"`
+						} `json:"registerOptions"`
+					} `json:"registrations"`
+				}
+				if err := json.Unmarshal(request.Params, &params); err != nil {
+					t.Fatal(err)
+				}
+				if len(params.Registrations) != 1 || params.Registrations[0].Method != "workspace/didChangeWatchedFiles" {
+					t.Fatalf("unexpected watcher registration: %s", request.Params)
+				}
+				var patterns []string
+				for _, watcher := range params.Registrations[0].RegisterOptions.Watchers {
+					patterns = append(patterns, watcher.GlobPattern)
+				}
+				if !slices.Equal(patterns, []string{"**/*.mcl", "**/metadata.yaml"}) {
+					t.Fatalf("expected compiler input globs, got %v", patterns)
+				}
+				send(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":null}`, request.ID))
+			}
+
+			send(t, openReferenceDocument(main, 4, workspaceMain))
+			if got := checkDiagnostics(t, receive(t), main, "4"); len(got) != 0 {
+				t.Fatalf("initial diagnostics: %+v", got)
+			}
+			if !supported {
+				return
+			}
+			writeWorkspaceSource(t, f.dep, "$value = $missing\n")
+			send(t, fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":%q,"type":2}]}}`, dep))
+			if got := checkDiagnostics(t, receive(t), main, "4"); len(got) != 1 || got[0].Range.Start.Line != 0 ||
+				!strings.Contains(got[0].Message, "$missing") {
+				t.Fatalf("saved dependency diagnostic not anchored at its import: %+v", got)
+			}
+			writeWorkspaceSource(t, f.dep, workspaceDepSaved)
+			send(t, fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":%q}}}`, main))
+			if got := checkDiagnostics(t, receive(t), main, "4"); len(got) != 0 {
+				t.Fatalf("saved dependency repair did not clear the importer: %+v", got)
+			}
+		})
 	}
 }
 
