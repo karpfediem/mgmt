@@ -36,6 +36,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -171,6 +174,53 @@ func TestServeVariableReferencesSnapshots(t *testing.T) {
 	}
 }
 
+func TestServeRejectsInvalidWorkspaceConfiguration(t *testing.T) {
+	for _, tt := range []struct {
+		name, params string
+	}{
+		{"remote root", `{"rootUri":"file://remote.example/project","initializationOptions":{"entrypoint":"main.mcl"}}`},
+		{"escaping entrypoint", `{"rootUri":"file:///project","initializationOptions":{"entrypoint":"../main.mcl"}}`},
+		{"absolute entrypoint", `{"rootUri":"file:///project","initializationOptions":{"entrypoint":"/project/main.mcl"}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			replies := serveReferenceSessionWithParams(t, tt.params)
+			checkRPCError(t, replies["init"], `"init"`, -32602)
+		})
+	}
+}
+
+func TestServeRootURIWithoutEntrypointUsesOpenBuffers(t *testing.T) {
+	root := t.TempDir()
+	mainPath := filepath.Join(root, "main.mcl")
+	depPath := filepath.Join(root, "dep.mcl")
+	if err := os.WriteFile(depPath, []byte("$value = \"saved\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fileURI := func(filename string) string { return (&url.URL{Scheme: "file", Path: filename}).String() }
+	main, dep := fileURI(mainPath), fileURI(depPath)
+	for _, tt := range []struct {
+		name, options string
+	}{
+		{"absent options", ""},
+		{"null options", `,"initializationOptions":null`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			params := fmt.Sprintf(`{"rootUri":%q%s}`, fileURI(root), tt.options)
+			replies := serveReferenceSessionWithParams(t, params,
+				openReferenceDocument(main, 1, "import \"dep.mcl\" as dep\nif $dep.value {}\n"),
+				referenceQuery("unopened", "definition", main, 1, 8),
+				openReferenceDocument(dep, 1, "$value = true\n"),
+				referenceQuery("open", "hover", main, 1, 8),
+				fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":%q}}}`, dep),
+				referenceQuery("closed", "definition", main, 1, 8),
+			)
+			checkReferenceNull(t, replies["unopened"])
+			checkReferenceHover(t, replies["open"], "bool")
+			checkReferenceNull(t, replies["closed"])
+		})
+	}
+}
+
 func openReferenceDocument(uri string, version int, text string) string {
 	return fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":%q,"languageId":"mcl","version":%d,"text":%q}}}`, uri, version, text)
 }
@@ -185,8 +235,13 @@ func referenceQuery(id, kind, uri string, line, character int) string {
 
 func serveReferenceSession(t *testing.T, messages ...string) map[string]testReply {
 	t.Helper()
+	return serveReferenceSessionWithParams(t, `{}`, messages...)
+}
+
+func serveReferenceSessionWithParams(t *testing.T, params string, messages ...string) map[string]testReply {
+	t.Helper()
 	var in, out bytes.Buffer
-	const init = `{"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}`
+	init := fmt.Sprintf(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":%s}`, params)
 	fmt.Fprintf(&in, "Content-Length: %d\r\n\r\n%s", len(init), init)
 	for _, body := range messages {
 		fmt.Fprintf(&in, "Content-Length: %d\r\n\r\n%s", len(body), body)

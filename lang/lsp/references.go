@@ -40,20 +40,37 @@ import (
 	"github.com/purpleidea/mgmt/lang/analysis"
 )
 
-// documentPath maps local file URIs to logical compiler paths, without
-// resolving symlinks or consulting the host filesystem.
-func documentPath(uri string) string {
+// localFilePath decodes a local file URI without consulting the filesystem.
+func localFilePath(uri string) string {
 	u, err := url.Parse(uri)
 	if err != nil || u.Scheme != "file" || u.Opaque != "" || u.User != nil ||
 		(u.Host != "" && !strings.EqualFold(u.Host, "localhost")) ||
 		u.ForceQuery || u.RawQuery != "" || strings.Contains(uri, "#") {
 		return ""
 	}
-	if !path.IsAbs(u.Path) || strings.HasPrefix(u.Path, "//") || path.Ext(u.Path) != ".mcl" ||
+	if !path.IsAbs(u.Path) || strings.HasPrefix(u.Path, "//") ||
 		strings.ContainsAny(u.Path, "\x00\\") || !utf8.ValidString(u.Path) {
 		return ""
 	}
-	return path.Clean(u.Path)
+	return u.Path
+}
+
+// documentPath maps local MCL file URIs to logical compiler paths.
+func documentPath(uri string) string {
+	filename := localFilePath(uri)
+	if path.Ext(filename) != ".mcl" {
+		return ""
+	}
+	return path.Clean(filename)
+}
+
+type referenceProject struct {
+	root, entry string
+}
+
+func (p *referenceProject) contains(filename string) bool {
+	suffix, ok := strings.CutPrefix(filename, p.root)
+	return ok && suffix != "" && (p.root == "/" || suffix[0] == '/')
 }
 
 type referenceSnapshot struct {
@@ -67,12 +84,14 @@ func (s *server) snapshot() *referenceSnapshot {
 		return s.references
 	}
 	snapshot := &referenceSnapshot{
-		files:   make(map[string]string),
-		uris:    make(map[string]string),
-		results: make(map[string]*analysis.Result),
+		files: make(map[string]string),
+		uris:  make(map[string]string),
+	}
+	if s.project == nil {
+		snapshot.results = make(map[string]*analysis.Result)
 	}
 	for uri, doc := range s.documents {
-		if doc.path == "" {
+		if doc.path == "" || s.project != nil && !s.project.contains(doc.path) {
 			continue
 		}
 		if _, duplicate := snapshot.uris[doc.path]; duplicate {
@@ -125,6 +144,9 @@ func (s *server) referenceRequest(ctx context.Context, method string, id, params
 }
 
 func (s *server) reference(ctx context.Context, method, uri string, pos position) any {
+	if s.project != nil {
+		return s.projectReference(ctx, method, uri, pos)
+	}
 	doc := s.documents[uri]
 	if doc.path == "" {
 		return nil
@@ -144,10 +166,49 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 		result, _ = analysis.Analyze(ctx, doc.path, snapshot.files)
 		snapshot.results[doc.path] = result
 	}
+	return s.referenceAt(result, snapshot, method, doc.path, offset)
+}
+
+func (s *server) projectReference(ctx context.Context, method, uri string, pos position) any {
+	filename := documentPath(uri)
+	if !s.project.contains(filename) {
+		return nil
+	}
+	snapshot := s.snapshot()
+	if openURI, open := snapshot.uris[filename]; open && openURI == "" {
+		return nil
+	}
+	// Saved dependencies can change without an LSP notification. Never
+	// reuse a project result or analyze the buffer as a separate entrypoint.
+	result, _ := analysis.AnalyzeWorkspace(ctx, s.project.root, s.project.entry, snapshot.files, nil)
 	if result == nil {
 		return nil
 	}
-	ref, found := result.Lookup(doc.path, offset)
+	for filename, openURI := range snapshot.uris {
+		if openURI != "" {
+			continue
+		}
+		if _, used := result.Source(filename); used {
+			// A saved copy cannot stand in for conflicting open buffers.
+			return nil
+		}
+	}
+	text, found := result.Source(filename)
+	if !found {
+		return nil
+	}
+	offset, ok := offsetAt(text, pos)
+	if !ok {
+		return nil
+	}
+	return s.referenceAt(result, snapshot, method, filename, offset)
+}
+
+func (s *server) referenceAt(result *analysis.Result, snapshot *referenceSnapshot, method, filename string, offset int) any {
+	if result == nil {
+		return nil
+	}
+	ref, found := result.Lookup(filename, offset)
 	if !found {
 		return nil
 	}
@@ -159,10 +220,19 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 	}
 	span := ref.Declaration
 	targetURI := snapshot.uris[span.Path]
+	if s.project != nil {
+		if !s.project.contains(span.Path) {
+			return nil
+		}
+		targetURI = (&url.URL{Scheme: "file", Path: span.Path}).String()
+	}
 	if targetURI == "" {
 		return nil
 	}
-	text := snapshot.files[span.Path]
+	text, found := result.Source(span.Path)
+	if !found {
+		return nil
+	}
 	start := positionAt(text, span.Start)
 	end := start
 	for _, r := range text[span.Start:span.End] { // The identifier is on one line.

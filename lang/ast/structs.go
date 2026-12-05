@@ -5432,7 +5432,11 @@ func (obj *StmtProg) importSystemScope(name string) (*interfaces.Scope, error) {
 // importScopeWithInputs returns a local or remote scope from an inputs string.
 // The inputs string is the common frontend for a lot of our parsing decisions.
 func (obj *StmtProg) importScopeWithInputs(s string, scope *interfaces.Scope, parentVertex *pgraph.SelfVertex) (*interfaces.Scope, error) {
-	input, err := inputs.ParseInput(s, obj.data.Fs)
+	parse := inputs.ParseInput
+	if obj.data.StaticOnly {
+		parse = inputs.ParseFileInput
+	}
+	input, err := parse(s, obj.data.Fs)
 	if err != nil {
 		return nil, errwrap.Wrapf(err, "could not activate an input parser")
 	}

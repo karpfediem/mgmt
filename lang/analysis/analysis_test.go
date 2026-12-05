@@ -31,12 +31,16 @@ package analysis_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/purpleidea/mgmt/lang/analysis"
+
+	"golang.org/x/sys/unix"
 )
 
 const entry = "/snapshot/main.mcl"
@@ -201,5 +205,194 @@ print [fmt.printf(fmt.printf("%s", "%d"), $value)] {}
 	files[entry] = strings.Replace(text, `fmt.printf("%s", "%d")`, `"%d"`, 1)
 	if _, err := analysis.Analyze(context.Background(), entry, files); err == nil {
 		t.Fatal("a literal integer format must reject a string argument")
+	}
+}
+
+func writeWorkspaceFile(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkSource(t *testing.T, result *analysis.Result, path, want string) {
+	t.Helper()
+	if got, ok := result.Source(path); !ok || got != want {
+		t.Errorf("Source(%q) = %q, %t; want %q", path, got, ok, want)
+	}
+}
+
+func TestAnalyzeWorkspaceSources(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	main := filepath.Join(root, "app", "main.mcl")
+	dep := filepath.Join(root, "lib", "dep.mcl")
+	virtual := filepath.Join(root, "lib", "virtual", "main.mcl")
+	leaf := filepath.Join(root, "leaf.mcl")
+	unused := filepath.Join(root, "unused.mcl")
+	unusedOverlay := filepath.Join(root, "unopened", "buffer.mcl")
+
+	mainText := `import "../lib/dep.mcl" as dep
+print [$dep.value] {}`
+	depText := `import "virtual/" as virtual
+$value = $virtual.exported`
+	virtualText := `import "../../leaf.mcl" as leaf
+$exported = $leaf.value`
+	oldLeaf := `$value = "saved café"`
+	writeWorkspaceFile(t, main, mainText)
+	writeWorkspaceFile(t, dep, `$value = 42`)
+	writeWorkspaceFile(t, leaf, oldLeaf)
+	writeWorkspaceFile(t, unused, `$broken = `)
+	overlays := map[string]string{dep: depText, virtual: virtualText, unusedOverlay: `$broken = `}
+
+	result, err := analysis.AnalyzeWorkspace(ctx, root, main, overlays, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSource(t, result, main, mainText)
+	checkSource(t, result, dep, depText)
+	checkSource(t, result, virtual, virtualText)
+	checkSource(t, result, leaf, oldLeaf)
+	for _, path := range []string{unused, unusedOverlay} {
+		if text, ok := result.Source(path); ok {
+			t.Errorf("unused file %q captured as %q", path, text)
+		}
+	}
+	checkReference(t, result, main, strings.LastIndex(mainText, "value"), dep, strings.Index(depText, "$value")+1, "value", "str")
+	checkReference(t, result, dep, strings.LastIndex(depText, "exported"), virtual, strings.Index(virtualText, "$exported")+1, "exported", "str")
+	use := strings.LastIndex(virtualText, "value")
+	checkReference(t, result, virtual, use, leaf, 1, "value", "str")
+
+	newLeaf := "# externally edited without opening the file\n" + oldLeaf
+	writeWorkspaceFile(t, leaf, newLeaf)
+	fresh, err := analysis.AnalyzeWorkspace(ctx, root, main, overlays, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSource(t, fresh, leaf, newLeaf)
+	checkReference(t, fresh, virtual, use, leaf, strings.Index(newLeaf, "$value")+1, "value", "str")
+	checkSource(t, result, leaf, oldLeaf)
+	checkReference(t, result, virtual, use, leaf, 1, "value", "str")
+}
+
+func TestAnalyzeWorkspaceUsesSavedMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name, importPath, dir string
+	}{
+		{"local directory", "pkg/", "pkg"},
+		{"saved module", "git://example.invalid/pkg", "modules/example.invalid/pkg"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			main := filepath.Join(root, "main.mcl")
+			dir := filepath.Join(root, tc.dir)
+			chosen := filepath.Join(dir, "nested", "export.mcl")
+			metadata := filepath.Join(dir, "metadata.yaml")
+			mainText := fmt.Sprintf("import %q as pkg\nprint [$pkg.value] {}", tc.importPath)
+			valueText := "# selected by compiler metadata\n$value = \"selected\""
+			writeWorkspaceFile(t, metadata, "main: nested/export.mcl\n")
+			writeWorkspaceFile(t, filepath.Join(dir, "main.mcl"), `$different = 42`)
+			writeWorkspaceFile(t, chosen, valueText)
+
+			result, err := analysis.AnalyzeWorkspace(context.Background(), root, main, map[string]string{main: mainText}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkReference(t, result, main, strings.LastIndex(mainText, "value"), chosen, strings.Index(valueText, "$value")+1, "value", "str")
+			checkSource(t, result, chosen, valueText)
+		})
+	}
+}
+
+func TestAnalyzeWorkspaceConfinesInputs(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	main := filepath.Join(root, "main.mcl")
+	outside := filepath.Join(base, "project-neighbor", "dep.mcl")
+	value := `$value = "saved"`
+	writeWorkspaceFile(t, outside, value)
+	writeWorkspaceFile(t, filepath.Join(root, "dep.mcl"), value)
+	writeWorkspaceFile(t, filepath.Join(root, "bad-main", "metadata.yaml"), "main: ../../project-neighbor/dep.mcl\n")
+	writeWorkspaceFile(t, filepath.Join(root, "bad-metadata", "main.mcl"), value)
+	writeWorkspaceFile(t, filepath.Join(root, "dep.yaml"), "main: main.mcl\n")
+	for path, target := range map[string]string{
+		"escape.mcl":                 "../project-neighbor/dep.mcl",
+		"escape-dir":                 "../project-neighbor",
+		"in-root-alias.mcl":          "dep.mcl",
+		"bad-metadata/metadata.yaml": "../dep.yaml",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, path := range []string{
+		"../project-neighbor/dep.mcl",
+		"%2e%2e/project-neighbor/dep.mcl",
+		outside,
+		"escape.mcl",
+		"escape-dir/dep.mcl",
+		"in-root-alias.mcl",
+		"bad-main/",
+		"bad-metadata/",
+	} {
+		t.Run(path, func(t *testing.T) {
+			text := fmt.Sprintf("import %q as dep\nprint [$dep.value] {}", path)
+			result, err := analysis.AnalyzeWorkspace(ctx, root, main, map[string]string{main: text}, nil)
+			if err == nil || result != nil {
+				t.Fatalf("unexpected success for %q: result=%v, error=%v", path, result, err)
+			}
+		})
+	}
+
+	for _, invalid := range []string{outside, "main.mcl", `print "raw" {}`} {
+		if result, err := analysis.AnalyzeWorkspace(ctx, root, invalid, nil, nil); err == nil || result != nil {
+			t.Errorf("unexpected success for entry %q: result=%v, error=%v", invalid, result, err)
+		}
+	}
+	overlays := map[string]string{main: `print "main" {}`, outside: value}
+	if result, err := analysis.AnalyzeWorkspace(ctx, root, main, overlays, nil); err == nil || result != nil {
+		t.Errorf("unexpected success with outside overlay: result=%v, error=%v", result, err)
+	}
+
+	// An editor buffer at the same logical path does not open its saved link.
+	alias := filepath.Join(root, "escape.mcl")
+	mainText := "import \"escape.mcl\" as dep\nprint [$dep.value] {}"
+	overlayText := "# editor contents\n$value = \"overlay\""
+	result, err := analysis.AnalyzeWorkspace(ctx, root, main, map[string]string{main: mainText, alias: overlayText}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSource(t, result, alias, overlayText)
+	checkReference(t, result, main, strings.LastIndex(mainText, "value"), alias, strings.Index(overlayText, "$value")+1, "value", "str")
+}
+
+func TestAnalyzeWorkspaceRejectsPipe(t *testing.T) {
+	root := t.TempDir()
+	pipe := filepath.Join(root, "pipe.mcl")
+	if err := unix.Mkfifo(pipe, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		main := filepath.Join(root, "main.mcl")
+		_, err := analysis.AnalyzeWorkspace(context.Background(), root, main, map[string]string{main: `import "pipe.mcl"`}, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "not a regular workspace file") {
+			t.Fatalf("expected rejection before opening a pipe, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		// If a regression blocked opening the pipe for reading, release it.
+		if f, err := os.OpenFile(pipe, os.O_WRONLY|unix.O_NONBLOCK, 0); err == nil {
+			f.Close()
+		}
+		t.Fatal("analyzing a pipe blocked")
 	}
 }

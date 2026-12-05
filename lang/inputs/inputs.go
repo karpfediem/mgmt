@@ -36,6 +36,7 @@
 package inputs
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -62,18 +63,20 @@ import (
 // contains a metadata.yaml file. Below we have the input parsers that implement
 // some of this logic.
 
-var (
-	// inputOrder contains the correct running order of the input functions.
-	inputOrder = []func(string, engine.Fs) (*ParsedInput, error){
-		inputEmpty,
-		inputStdin,
-		inputMetadata,
-		inputMcl,
-		inputDirectory,
-		inputCode,
-		//inputFail,
+type inputParser func(string, engine.Fs) (*ParsedInput, error)
+
+func detectInput(s string, fs engine.Fs, parsers ...inputParser) (*ParsedInput, error) {
+	for _, parse := range parsers {
+		if input, err := parse(s, fs); input != nil || err != nil {
+			return input, err
+		}
 	}
-)
+	return nil, nil
+}
+
+func inputFile(s string, fs engine.Fs) (*ParsedInput, error) {
+	return detectInput(s, fs, inputMetadata, inputMcl, inputDirectory)
+}
 
 // ParsedInput is the output struct which contains all the information we need.
 type ParsedInput struct {
@@ -98,28 +101,26 @@ func (obj *ParsedInput) String() string {
 	return s + "}"
 }
 
-// ParseInput runs the list if input parsers to know how to run the lexer,
-// parser, and so on... The fs input is the source filesystem to look in.
+// ParseInput recognizes CLI entrypoints, including stdin and inline source.
 func ParseInput(s string, fs engine.Fs) (*ParsedInput, error) {
-	var err error
-	var output *ParsedInput
-	activated := false
-	// i decided this was a cleaner way of input parsing than a big if-else!
-	for _, fn := range inputOrder { // list of input detection functions
-		output, err = fn(s, fs)
-		if err != nil {
-			return nil, err
-		}
-		if output != nil { // activated!
-			activated = true
-			break
-		}
-	}
-	if !activated {
+	input, err := detectInput(s, fs, inputEmpty, inputStdin, inputFile, inputCode)
+	if input == nil && err == nil {
 		return nil, fmt.Errorf("input is invalid")
 	}
+	return input, err
+}
 
-	return output, nil
+// ParseFileInput resolves a compiler-selected path on fs. Unlike CLI input, an
+// unresolved import is never interpreted as source text or read from stdin.
+func ParseFileInput(s string, fs engine.Fs) (*ParsedInput, error) {
+	if !filepath.IsAbs(s) {
+		return nil, fmt.Errorf("expected an absolute import path: %q", s)
+	}
+	input, err := inputFile(s, fs)
+	if input == nil && err == nil {
+		return nil, fmt.Errorf("no MCL entrypoint at %q", s)
+	}
+	return input, err
 }
 
 // absify makes a path absolute if it's not already.
@@ -198,6 +199,7 @@ func inputMetadata(s string, fs engine.Fs) (*ParsedInput, error) {
 	if err != nil {
 		return nil, errwrap.Wrapf(err, "file: `%s` does not exist", s)
 	}
+	defer f.Close()
 
 	// parse metadata file and save it to the fs
 	metadata, err := interfaces.ParseMetadata(f)
@@ -319,21 +321,17 @@ func inputDirectory(s string, fs engine.Fs) (*ParsedInput, error) {
 	// try looking for a metadata file in the root
 	md := s + interfaces.MetadataFilename // absolute file
 	if _, err := fs.Stat(md); err == nil {
-		if x, err := inputMetadata(md, fs); err != nil { // recurse
-			return nil, err
-		} else if x != nil {
-			return x, nil // recursed successfully!
-		}
+		return inputMetadata(md, fs)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 
 	// try looking for a main.mcl file in the root
 	mf := s + interfaces.MainFilename // absolute file
 	if _, err := fs.Stat(mf); err == nil {
-		if x, err := inputMcl(mf, fs); err != nil { // recurse
-			return nil, err
-		} else if x != nil {
-			return x, nil // recursed successfully!
-		}
+		return inputMcl(mf, fs)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 
 	// no other options left, didn't activate!

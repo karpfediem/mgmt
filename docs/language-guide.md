@@ -17,10 +17,33 @@ input and output; no separate server executable is needed.
 Run `mgmt lsp --help` to check whether your installed `mgmt` supports the
 command. The server reports syntax diagnostics for open documents. On a
 variable used as a value, Go to Definition selects its declaration when
-available, and Hover shows its statically checked type when known. These
-features use the current text of open `.mcl` files, including unsaved edits.
-Open any imported local `.mcl` files you want the server to analyze. The
-server does not run code, fetch modules, or apply configuration.
+available, and Hover shows its statically checked type when known. By
+default these features use only the current text of open `.mcl` files,
+including unsaved edits. Open any imported local `.mcl` files you want the
+server to analyze in this mode.
+
+To analyze a project with one entrypoint, configure your LSP client to send
+the project directory as `rootUri` and a clean, root-relative `.mcl` path as
+`initializationOptions.entrypoint` in its `initialize` request. For example:
+
+```json
+{
+  "rootUri": "file:///home/alice/my-project",
+  "initializationOptions": { "entrypoint": "config/main.mcl" }
+}
+```
+
+In this mode, Go to Definition and Hover use the configured entrypoint's
+context, including when you query a dependency. Open `.mcl` buffers inside
+the project override their saved copies. The server reads other needed
+`.mcl` files and compiler-requested `metadata.yaml` from inside the project
+directory, without following symlinks below it, so a definition can point
+to a file that isn't open. Each query recomputes project analysis using the
+latest open buffers and saved files; closing a buffer discards its override.
+If the project cannot be loaded or scoped, the server does not switch back
+to open-buffer analysis.
+
+The server does not run code, fetch modules, or apply configuration.
 
 ## Theory
 

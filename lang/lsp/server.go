@@ -36,6 +36,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"path/filepath"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -109,6 +111,7 @@ type server struct {
 	state      sessionState
 	documents  map[string]openDocument
 	references *referenceSnapshot
+	project    *referenceProject
 }
 
 // Serve runs a single LSP session on in and out. It writes only framed JSON-RPC
@@ -192,6 +195,10 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 		if len(params) == 0 || params[0] != '{' {
 			return s.fail(id, codeInvalidParams, "Invalid params")
 		}
+		project, err := parseReferenceProject(params)
+		if err != nil {
+			return s.fail(id, codeInvalidParams, err.Error())
+		}
 		result := struct {
 			Capabilities capabilities `json:"capabilities"`
 		}{
@@ -202,6 +209,7 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 				HoverProvider:      true,
 			},
 		}
+		s.project = project
 		s.state = initialized
 		return writeFrame(s.out, response{JSONRPC: jsonRPCVersion, ID: id, Result: result})
 
@@ -218,6 +226,45 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 	default:
 		return s.fail(id, codeMethodNotFound, "Method not found")
 	}
+}
+
+func parseReferenceProject(params json.RawMessage) (*referenceProject, error) {
+	var p struct {
+		RootURI json.RawMessage `json:"rootUri"`
+		Options json.RawMessage `json:"initializationOptions"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, errors.New("Invalid params")
+	}
+	// The LSP permits arbitrary initialization options. Only an object
+	// containing our explicit entrypoint option opts in.
+	if len(p.Options) == 0 || p.Options[0] != '{' {
+		return nil, nil
+	}
+	var options map[string]json.RawMessage
+	if err := json.Unmarshal(p.Options, &options); err != nil {
+		return nil, errors.New("Invalid initializationOptions")
+	}
+	rawEntry, ok := options["entrypoint"]
+	if !ok {
+		return nil, nil
+	}
+	var entry string
+	if err := json.Unmarshal(rawEntry, &entry); err != nil ||
+		!filepath.IsLocal(entry) || filepath.Clean(entry) != entry ||
+		filepath.Ext(entry) != ".mcl" || strings.ContainsAny(entry, "\x00\\") {
+		return nil, errors.New("entrypoint must be a clean root-relative .mcl path")
+	}
+	var rootURI string
+	if err := json.Unmarshal(p.RootURI, &rootURI); err != nil {
+		return nil, errors.New("rootUri must be a local file URI when entrypoint is set")
+	}
+	root := localFilePath(rootURI)
+	if root == "" {
+		return nil, errors.New("rootUri must be a local file URI when entrypoint is set")
+	}
+	root = filepath.Clean(root)
+	return &referenceProject{root: root, entry: filepath.Join(root, entry)}, nil
 }
 
 func (s *server) fail(id json.RawMessage, code int, message string) error {

@@ -38,7 +38,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/purpleidea/mgmt/engine"
 	_ "github.com/purpleidea/mgmt/engine/resources" // register compiler-visible resource schemas
 	"github.com/purpleidea/mgmt/lang"
 	"github.com/purpleidea/mgmt/lang/ast"
@@ -68,7 +70,8 @@ type Reference struct {
 
 // Result is the index of variable uses in a scoped source snapshot.
 type Result struct {
-	uses map[string][]occurrence
+	uses    map[string][]occurrence
+	sources map[string]*source
 }
 
 type occurrence struct {
@@ -85,6 +88,34 @@ func (r *Result) Lookup(path string, byteOffset int) (Reference, bool) {
 		return Reference{}, false
 	}
 	return uses[i].reference, true
+}
+
+// Source returns the original text at path in this source snapshot. Workspace
+// results contain only .mcl inputs accessed by the compiler, including imports.
+func (r *Result) Source(path string) (string, bool) {
+	path = filepath.Clean(path)
+	file, ok := r.sources[path]
+	if !ok || filepath.Ext(path) != interfaces.DotFileNameExtension {
+		return "", false
+	}
+	return file.text, true
+}
+
+// Timings measures non-overlapping wall-clock durations for AnalyzeWorkspace.
+// Input includes workspace setup and loading the entrypoint. Parse includes all
+// LexParser calls, including imports. Scope includes compiler setup, expansion,
+// resolving and reading imports (except their LexParser calls), and collecting
+// bindings. Unify includes solver setup, type checking and writeback. Index
+// includes building the returned source index from compiler observations.
+type Timings struct {
+	Input, Parse, Scope, Unify, Index time.Duration
+}
+
+func (t *Timings) start() time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return time.Now()
 }
 
 // Analyze runs parsing, expansion, scoping, and type checking on a snapshot
@@ -119,7 +150,14 @@ func Analyze(ctx context.Context, entry string, files map[string]string) (*Resul
 	if _, ok := sources[entry]; !ok {
 		return nil, fmt.Errorf("entry %q is not in the source snapshot", entry)
 	}
+	return analyze(ctx, entry, fs, sources, "/"+interfaces.ModuleDirectory, nil, time.Time{})
+}
+
+func analyze(ctx context.Context, entry string, fs engine.Fs, sources map[string]*source, modules string, timings *Timings, started time.Time) (*Result, error) {
 	input, err := inputs.ParseInput(entry, fs)
+	if timings != nil {
+		timings.Input = time.Since(started)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -127,14 +165,27 @@ func Analyze(ctx context.Context, entry string, files map[string]string) (*Resul
 	// Like the editor's syntax check, allow a buffer without the final LF.
 	// The added byte is never stored in the FS or included in a source span.
 	parse := func(reader io.Reader) (interfaces.Stmt, error) {
-		return parser.LexParse(io.MultiReader(reader, strings.NewReader("\n")))
+		start := timings.start()
+		stmt, err := parser.LexParse(io.MultiReader(reader, strings.NewReader("\n")))
+		if timings != nil {
+			timings.Parse += time.Since(start)
+		}
+		return stmt, err
 	}
 	program, err := parse(bytes.NewReader(input.Main))
 	if err != nil {
 		return nil, fmt.Errorf("could not parse %s: %w", entry, err)
 	}
+	scopeStarted := timings.start()
+	var entryParse time.Duration
+	if timings != nil {
+		entryParse = timings.Parse
+	}
 	importGraph, err := pgraph.NewGraph("importGraph")
 	if err != nil {
+		if timings != nil {
+			timings.Scope = time.Since(scopeStarted)
+		}
 		return nil, err
 	}
 	root := &pgraph.SelfVertex{Graph: importGraph}
@@ -149,7 +200,7 @@ func Analyze(ctx context.Context, entry string, files map[string]string) (*Resul
 		Files:                 input.Files,
 		Imports:               root,
 		Metadata:              input.Metadata,
-		Modules:               "/" + interfaces.ModuleDirectory,
+		Modules:               modules,
 		LexParser:             parse,
 		StrInterpolater:       interpolate.StrInterpolate,
 		Logf:                  logf,
@@ -158,6 +209,9 @@ func Analyze(ctx context.Context, entry string, files map[string]string) (*Resul
 		OnVariableDeclaration: trace.declared,
 	}
 	scoped, err := lang.ScopeProgram(program, data, "")
+	if timings != nil {
+		timings.Scope = time.Since(scopeStarted) - (timings.Parse - entryParse)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -165,21 +219,33 @@ func Analyze(ctx context.Context, entry string, files map[string]string) (*Resul
 		return nil, err
 	}
 
+	unifyStarted := timings.start()
 	solver, err := unification.LookupDefault()
-	if err != nil {
-		return trace.result(nil), err
+	var solution *unification.InvariantSolution
+	if err == nil {
+		capture := &solverCapture{Solver: solver}
+		unifier := &unification.Unifier{
+			AST:          scoped,
+			Solver:       capture,
+			UnifiedState: types.NewUnifiedState(),
+			Logf:         logf,
+		}
+		if err = unifier.Unify(ctx); err != nil {
+			err = fmt.Errorf("could not unify types: %w", err)
+		} else {
+			solution = capture.solution
+		}
 	}
-	capture := &solverCapture{Solver: solver}
-	unifier := &unification.Unifier{
-		AST:          scoped,
-		Solver:       capture,
-		UnifiedState: types.NewUnifiedState(),
-		Logf:         logf,
+	if timings != nil {
+		timings.Unify = time.Since(unifyStarted)
 	}
-	if err := unifier.Unify(ctx); err != nil {
-		return trace.result(nil), fmt.Errorf("could not unify types: %w", err)
+
+	indexStarted := timings.start()
+	result := trace.result(solution)
+	if timings != nil {
+		timings.Index = time.Since(indexStarted)
 	}
-	return trace.result(capture.solution), nil
+	return result, err
 }
 
 // Keep the per-expression solution, but only expose it when Unify also
@@ -200,14 +266,14 @@ type binding struct {
 }
 
 type bindingTrace struct {
-	fs           *util.AferoFs
+	fs           engine.Fs
 	sources      map[string]*source
 	uses         map[interfaces.Expr]Span
 	bindings     []binding
 	declarations map[interfaces.Expr]Span
 }
 
-func newBindingTrace(fs *util.AferoFs, sources map[string]*source) *bindingTrace {
+func newBindingTrace(fs engine.Fs, sources map[string]*source) *bindingTrace {
 	return &bindingTrace{
 		fs:           fs,
 		sources:      sources,
@@ -313,7 +379,7 @@ func (t *bindingTrace) result(solution *unification.InvariantSolution) *Result {
 		}
 	}
 
-	result := &Result{uses: make(map[string][]occurrence)}
+	result := &Result{uses: make(map[string][]occurrence), sources: t.sources}
 	for span, ref := range groups {
 		result.uses[span.Path] = append(result.uses[span.Path], occurrence{span.Start, span.End, ref})
 	}
