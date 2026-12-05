@@ -2443,7 +2443,7 @@ func TestLexParse0(t *testing.T) {
 				StripPackageNames: true,
 				HidePrivateFields: true,
 				HideZeroValues:    true,
-				FieldExclusions:   regexp.MustCompile(`^(Textarea)$`),
+				FieldExclusions:   regexp.MustCompile(`^(Textarea|NameTextarea)$`),
 				//FieldFilter       func(reflect.StructField, reflect.Value) bool
 				//HomePackage       string
 				//Separator         string
@@ -2492,6 +2492,69 @@ func TestLexParse0(t *testing.T) {
 			t.Logf("test #%d:   actual: \n\n%s\n", index, lo1)
 			t.Logf("test #%d: expected: \n\n%s", index, lo2)
 			t.Logf("test #%d: diff:\n%s", index, diff)
+		})
+	}
+}
+
+func TestLexParseNameTextarea(t *testing.T) {
+	tests := []struct {
+		desc                 string
+		prefix, name, suffix string
+	}{
+		{"inferred function", "func ", "pick", "() { \"first\" }"},
+		{"typed function", "func ", "pick", "() str { \"first\" }"},
+		{"composite class", "class ", "base : inner: leaf", " {}"},
+		{"class with arguments", "class ", "child", "($arg str) {}"},
+		{"include", "include ", "mod . thing", ""},
+		{"include with arguments", "include ", "mod . thing", "(\"value\")"},
+		{"aliased include", "include ", "mod . thing", " as alias"},
+		{"aliased include with arguments", "include ", "mod . thing", "(\"value\") as alias"},
+		{"plain call", "$answer = ", "choose", "(42)"},
+		{"qualified keyword call", "$answer = ", "mod . iter . map", "([])"},
+		{"keyword qualifier call", "$answer = ", "collect . res", "()"},
+		{"variable call", "$answer = ", "$ \tmod . choose", "(42)"},
+		{"anonymous call", "$answer = func() { 1 }()", "", ""},
+		{"operator desugaring", "$answer = 1 + 2", "", ""},
+		{"lookup desugaring", "$answer = [1][0]", "", ""},
+		{"panic desugaring", `panic("reason", true)`, "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			parsed, err := LexParse(strings.NewReader("\n" + tt.prefix + tt.name + tt.suffix + "\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stmt := parsed.(*ast.StmtProg).Body[0]
+			var area *interfaces.Textarea
+			switch stmt := stmt.(type) {
+			case *ast.StmtFunc:
+				area = stmt.NameTextarea
+			case *ast.StmtClass:
+				area = stmt.NameTextarea
+			case *ast.StmtInclude:
+				area = stmt.NameTextarea
+			case *ast.StmtBind:
+				area = stmt.Value.(*ast.ExprCall).NameTextarea
+			case *ast.StmtIf:
+				area = stmt.Condition.(*ast.ExprCall).NameTextarea
+			default:
+				t.Fatalf("unexpected statement %T", stmt)
+			}
+			if tt.name == "" {
+				if area != nil {
+					t.Errorf("synthesized call has a name position: %v", area)
+				}
+				return
+			}
+			if area == nil || !area.IsSet() {
+				t.Fatal("missing name position")
+			}
+			startRow, startCol := area.Pos()
+			endRow, endCol := area.End()
+			wantStart, wantEnd := len(tt.prefix), len(tt.prefix)+len(tt.name)
+			if startRow != 1 || startCol != wantStart || endRow != 1 || endCol != wantEnd {
+				t.Errorf("name position = %d:%d–%d:%d; want 1:%d–1:%d for %q", startRow, startCol, endRow, endCol, wantStart, wantEnd, tt.name)
+			}
 		})
 	}
 }

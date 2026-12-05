@@ -88,6 +88,79 @@ func TestReferencesUnusedDeclaration(t *testing.T) {
 	}
 }
 
+func TestReferencesCallableBindings(t *testing.T) {
+	const text = `import "fmt"
+func identity($value) { $value }
+func same($item) { identity($item) }
+$same = func() str { "lambda" }
+class same {
+	print "outer class" {}
+}
+func unused() str { "unused function" }
+class unused {
+	print "unused class" {}
+}
+class wrapper : same($title str) {
+	print [$title] {}
+}
+class wrapper($label str) {
+	func same($value) { identity($value) }
+	include same($label)
+	print [same($label)] {}
+}
+include same as unused
+include wrapper("one") as first
+include wrapper("two") as second
+include first . same("nested")
+if same(true) {}
+if first . same(true) {}
+print [second.same("second"), fmt.printf("%s", same("outer")), $same(), func() { "anon" }(), "a" + "b"] {}
+`
+	result, err := analysis.Analyze(context.Background(), entry, map[string]string{entry: text})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	span := func(fragment, name string) analysis.Span {
+		t.Helper()
+		start, relative := strings.Index(text, fragment), strings.Index(fragment, name)
+		if start < 0 || relative < 0 {
+			t.Fatalf("cannot locate %q in fixture fragment %q", name, fragment)
+		}
+		return analysis.Span{Path: entry, Start: start + relative, End: start + relative + len(name)}
+	}
+
+	// Each group is one declaration followed by its written uses in source
+	// order. Repeated class expansion and different instantiations of a
+	// polymorphic function must not duplicate the uses in their bodies.
+	for _, group := range [][]analysis.Span{
+		{span("func identity", "identity"), span("identity($item)", "identity"), span("{ identity($value)", "identity")},
+		{span("func same($item)", "same"), span("if same(true)", "same"), span(`same("outer")`, "same")},
+		{span("class same {", "same"), span("include same as", "same")},
+		{span("$same = ", "same"), span("$same()", "$same")},
+		{span("func unused", "unused")},
+		{span("class unused", "unused")},
+		{span("class wrapper : same", "wrapper : same"), span("include same($label)", "same"), span("include first . same", "first . same")},
+		{span("class wrapper($label", "wrapper"), span(`include wrapper("one")`, "wrapper"), span(`include wrapper("two")`, "wrapper")},
+		{span("func same($value)", "same"), span("[same($label)", "same"), span("if first . same(true)", "first . same"), span(`second.same("second")`, "second.same")},
+	} {
+		for _, query := range group {
+			checkReferences(t, result, entry, query.Start, true, group...)
+			checkReferences(t, result, entry, query.End-1, false, group[1:]...)
+			checkReferences(t, result, entry, query.End, true)
+		}
+	}
+
+	for _, query := range []analysis.Span{
+		span("as unused", "unused"), // Same spelling as real declarations.
+		span("fmt.printf(", "fmt.printf"),
+		span(`func() { "anon" }()`, "func"),
+		span(`"a" + "b"`, "+"),
+	} {
+		checkReferences(t, result, entry, query.Start, true)
+	}
+}
+
 func TestAnalyzeShadowing(t *testing.T) {
 	text := `$value = "outer"
 class child($value str) {

@@ -285,6 +285,66 @@ func TestServeWorkspaceFindReferences(t *testing.T) {
 	query("external-edit", dep, position{1, 16}, use, workspaceLocation(f.leaf, 2, 1, 5))
 }
 
+func TestServeWorkspaceCallableReferences(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	main, dep := workspaceTestURI(f.main), workspaceTestURI(f.dep)
+	writeWorkspaceSource(t, f.main, `import "sub/dep.mcl" as dep
+if "é😀" == dep . decorate("text") { include dep . widget
+}
+include dep.widget as visible
+`)
+	const saved = `func decorate($input str) str { $input }
+class widget {
+	print "widget" {}
+}
+`
+	writeWorkspaceSource(t, f.dep, saved)
+
+	send, receive := serveWorkspaceTrace(t)
+	send(t, f.initialize())
+	if reply := receive(t); string(reply.ID) != `"init"` || reply.Error != nil {
+		t.Fatalf("initialize: %+v", reply)
+	}
+	send(t, workspaceInitialized)
+
+	query := func(id, uri string, cursor position, includeDeclaration bool, want ...location) {
+		t.Helper()
+		send(t, findReferenceQuery(id, uri, cursor, includeDeclaration))
+		checkReferenceLocations(t, receive(t), want...)
+	}
+	call := workspaceLocation(f.main, 1, 12, 26) // After a BMP character and a surrogate pair.
+	include := workspaceLocation(f.main, 1, 45, 57)
+	aliasedInclude := workspaceLocation(f.main, 3, 8, 18)
+	query("saved", main, position{1, 18}, true, call, workspaceLocation(f.dep, 0, 5, 13))
+
+	send(t, openReferenceDocument(dep, 1, "# editor only\n\n"+saved))
+	checkDiagnostics(t, receive(t), dep, "1")
+	functionDecl := workspaceLocation(f.dep, 2, 5, 13)
+	classDecl := workspaceLocation(f.dep, 3, 6, 12)
+
+	query("qualified-call", main, position{1, 15}, true, call, functionDecl) // Inside spaced qualification.
+	query("function-declaration", dep, position{2, 5}, false, call)
+	query("qualified-include", main, position{1, 56}, true, include, aliasedInclude, classDecl)
+	query("class-declaration", dep, position{3, 6}, true, include, aliasedInclude, classDecl)
+	query("include-no-declaration", main, position{3, 9}, false, include, aliasedInclude)
+	query("include-alias", main, position{3, 22}, true)
+	query("split-surrogate", main, position{1, 6}, true)
+
+	for _, tc := range []struct {
+		id     string
+		cursor position
+		decl   location
+	}{
+		{"call", call.Range.Start, functionDecl},
+		{"include", include.Range.Start, classDecl},
+	} {
+		send(t, referenceQuery(tc.id+"-definition", "definition", main, tc.cursor.Line, tc.cursor.Character))
+		checkReferenceLocation(t, receive(t), tc.decl.URI, tc.decl.Range)
+		send(t, referenceQuery(tc.id+"-hover", "hover", main, tc.cursor.Line, tc.cursor.Character))
+		checkReferenceNull(t, receive(t))
+	}
+}
+
 // Use a single live transport so the on-disk change occurs between requests
 // without a new server instance or a client-side file change notification.
 func serveWorkspaceTrace(t *testing.T) (send func(*testing.T, string), receive func(*testing.T) testReply) {

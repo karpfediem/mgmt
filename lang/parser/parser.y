@@ -318,7 +318,8 @@ stmt:
 		}
 		relocate($6, $10, body) // the block spans the braces
 		$$.stmt = &ast.StmtFunc{
-			Name: $2.str,
+			Name:         $2.str,
+			NameTextarea: nameTextarea($2),
 			Func: &ast.ExprFunc{
 				Title:  $2.str,
 				Args:   $4.args,
@@ -368,9 +369,10 @@ stmt:
 			}
 		}
 		$$.stmt = &ast.StmtFunc{
-			Name: $2.str,
-			Func: fn,
-			Type: typ, // sam says add the type here instead...
+			Name:         $2.str,
+			NameTextarea: nameTextarea($2),
+			Func:         fn,
+			Type:         typ, // sam says add the type here instead...
 		}
 		locate(yylex, $1, yyDollar[len(yyDollar)-1], $$.stmt)
 	}
@@ -378,9 +380,10 @@ stmt:
 |	CLASS_IDENTIFIER colon_identifier OPEN_CURLY prog CLOSE_CURLY
 	{
 		$$.stmt = &ast.StmtClass{
-			Name: $2.str,
-			Args: nil,
-			Body: $4.stmt,
+			Name:         $2.str,
+			NameTextarea: nameTextarea($2),
+			Args:         nil,
+			Body:         $4.stmt,
 		}
 		relocate($3, $5, $4.stmt) // the block spans the braces
 		locate(yylex, $1, yyDollar[len(yyDollar)-1], $$.stmt)
@@ -390,9 +393,10 @@ stmt:
 |	CLASS_IDENTIFIER colon_identifier OPEN_PAREN args CLOSE_PAREN OPEN_CURLY prog CLOSE_CURLY
 	{
 		$$.stmt = &ast.StmtClass{
-			Name: $2.str,
-			Args: $4.args,
-			Body: $7.stmt,
+			Name:         $2.str,
+			NameTextarea: nameTextarea($2),
+			Args:         $4.args,
+			Body:         $7.stmt,
 		}
 		relocate($6, $8, $7.stmt) // the block spans the braces
 		locate(yylex, $1, yyDollar[len(yyDollar)-1], $$.stmt)
@@ -401,7 +405,8 @@ stmt:
 |	INCLUDE_IDENTIFIER dotted_identifier
 	{
 		$$.stmt = &ast.StmtInclude{
-			Name: $2.str,
+			Name:         $2.str,
+			NameTextarea: nameTextarea($2),
 		}
 		locate(yylex, $1, yyDollar[len(yyDollar)-1], $$.stmt)
 	}
@@ -409,8 +414,9 @@ stmt:
 |	INCLUDE_IDENTIFIER dotted_identifier OPEN_PAREN callargs CLOSE_PAREN
 	{
 		$$.stmt = &ast.StmtInclude{
-			Name: $2.str,
-			Args: $4.exprs,
+			Name:         $2.str,
+			NameTextarea: nameTextarea($2),
+			Args:         $4.exprs,
 		}
 		locate(yylex, $1, yyDollar[len(yyDollar)-1], $$.stmt)
 	}
@@ -419,8 +425,9 @@ stmt:
 |	INCLUDE_IDENTIFIER dotted_identifier AS_IDENTIFIER IDENTIFIER
 	{
 		$$.stmt = &ast.StmtInclude{
-			Name:  $2.str,
-			Alias: $4.str,
+			Name:         $2.str,
+			NameTextarea: nameTextarea($2),
+			Alias:        $4.str,
 		}
 		locate(yylex, $1, yyDollar[len(yyDollar)-1], $$.stmt)
 	}
@@ -429,9 +436,10 @@ stmt:
 |	INCLUDE_IDENTIFIER dotted_identifier OPEN_PAREN callargs CLOSE_PAREN AS_IDENTIFIER IDENTIFIER
 	{
 		$$.stmt = &ast.StmtInclude{
-			Name:  $2.str,
-			Args:  $4.exprs,
-			Alias: $7.str,
+			Name:         $2.str,
+			NameTextarea: nameTextarea($2),
+			Args:         $4.exprs,
+			Alias:        $7.str,
 		}
 		locate(yylex, $1, yyDollar[len(yyDollar)-1], $$.stmt)
 	}
@@ -855,8 +863,9 @@ call:
 	dotted_identifier OPEN_PAREN callargs CLOSE_PAREN
 	{
 		$$.expr = &ast.ExprCall{
-			Name: $1.str,
-			Args: $3.exprs,
+			Name:         $1.str,
+			NameTextarea: nameTextarea($1),
+			Args:         $3.exprs,
 			//Var: false, // default
 		}
 		locate(yylex, $1, yyDollar[len(yyDollar)-1], $$.expr)
@@ -866,8 +875,9 @@ call:
 |	dotted_var_identifier OPEN_PAREN callargs CLOSE_PAREN
 	{
 		$$.expr = &ast.ExprCall{
-			Name: $1.str,
-			Args: $3.exprs,
+			Name:         $1.str,
+			NameTextarea: nameTextarea($1),
+			Args:         $3.exprs,
 			// Instead of `Var: true`, we could have added a `$`
 			// prefix to the Name, but I felt this was more elegant.
 			Var: true, // lambda
@@ -2019,6 +2029,8 @@ colon_identifier:
 	{
 		posLast(yylex, yyDollar) // our pos
 		$$.str = $1.str + $2.str + $3.str
+		$$.endRow = $3.endRow
+		$$.endCol = $3.endCol
 	}
 ;
 dotted_identifier:
@@ -2089,6 +2101,13 @@ func pos(y yyLexer, dollar yySymType) {
 func posLast(y yyLexer, dollars []yySymType) {
 	// pick the last token in the set matched by the parser
 	pos(y, dollars[len(dollars)-1]) // our pos
+}
+
+// nameTextarea keeps an explicitly written name separate from the enclosing node.
+func nameTextarea(name yySymType) *interfaces.Textarea {
+	area := &interfaces.Textarea{}
+	area.Locate(name.row, name.col, name.endRow, name.endCol)
+	return area
 }
 
 // locate should be called after creating AST nodes from lexer tokens to store

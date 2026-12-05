@@ -258,6 +258,11 @@ type Data struct {
 	// target and the source location beginning at its declaration.
 	OnVariableDeclaration func(target Expr, name string, location *Textarea)
 
+	// OnNamedReference observes a written function or class declaration,
+	// or the name in a call or include. The target is the node in scope
+	// before any per-use copy; a call through $f selects a variable target.
+	OnNamedReference func(target Node, name *Textarea, declaration bool)
+
 	// StaticOnly prevents speculative function calls during compilation.
 	StaticOnly bool
 

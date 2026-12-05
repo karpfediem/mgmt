@@ -58,9 +58,7 @@ func TestReferencesAmbiguousObservations(t *testing.T) {
 
 			// Two compiled copies of one written use can contribute different
 			// binding observations. A later agreement must not erase a conflict.
-			first, copied, stable := &ast.ExprVar{}, &ast.ExprVar{}, &ast.ExprVar{}
-			trace.uses[first], trace.uses[copied], trace.uses[stable] = ambiguous, ambiguous, reliable
-			trace.bindings = []binding{{first, known}, {copied, tc.target}, {first, known}, {stable, known}}
+			trace.bindings = []binding{{ambiguous, known}, {ambiguous, tc.target}, {ambiguous, known}, {reliable, known}}
 			result := trace.result(nil)
 
 			if ref, ok := result.Lookup(path, ambiguous.Start); !ok || ref.Declaration != (Span{}) {

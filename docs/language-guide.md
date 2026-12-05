@@ -15,13 +15,17 @@ and pass `lsp` as the only argument. The server communicates over standard
 input and output; no separate server executable is needed.
 
 Run `mgmt lsp --help` to check whether your installed `mgmt` supports the
-command. The server reports syntax diagnostics for open documents. On a
-variable used as a value, Go to Definition selects its declaration when
-available, and Hover shows its statically checked type when known. Find All
-References works from a variable's declaration or a use. It lists uses
-the compiler resolved to that binding, including uses in string
-interpolation, not other variables with the same name. The editor can
-request that the declaration be included. A class body that is never
+command. The server reports syntax diagnostics for open documents. Go to
+Definition and Find All References use the compiler's bindings for variables,
+named MCL functions, and classes. For example, `build()` refers to a function,
+`$build()` calls a value stored in a variable, and `include build` refers to
+a class. The same spelling does not make these references interchangeable.
+
+Find All References works from the declaration or a use, including a
+qualified call or include in an importing file. The editor can request that
+the declaration be included. Hover reports checked types for variable values,
+not the return type of a call when the cursor is on its name. Builtins without
+an MCL source declaration have no reference list. A class body that is never
 included is not scoped, so its uses are not reported.
 
 By default the server analyzes the queried file as the entrypoint, using

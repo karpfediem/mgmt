@@ -62,16 +62,15 @@ type Span struct {
 	Start, End int
 }
 
-// Reference describes a variable use. Declaration selects just the name, not
-// its leading '$'. It is zero when there is no unique source declaration. Type
-// is empty if the compiler did not check this use or its instances disagree.
+// Reference describes a compiler-resolved source use. Declaration selects
+// the declared name, or is zero when no unique source declaration is known.
+// Type is reported only for variable values with an agreed checked type.
 type Reference struct {
 	Declaration Span
 	Type        string
 }
 
-// Result is the index of variable declarations and uses in a scoped source
-// snapshot.
+// Result indexes written declarations and uses in a scoped source snapshot.
 type Result struct {
 	declarations map[Span]int // bare name span to token start
 	uses         map[string][]occurrence
@@ -88,8 +87,8 @@ type declaration struct {
 	tokenStart int // includes the leading '$' when present
 }
 
-// Lookup returns the variable use at a byte offset, if one was observed. Its
-// declaration and type can be unavailable independently of each other.
+// Lookup returns the variable, call, or include use at the given byte offset.
+// Its declaration and type can be unavailable independently of each other.
 func (r *Result) Lookup(path string, byteOffset int) (Reference, bool) {
 	uses := r.uses[filepath.Clean(path)]
 	i := sort.Search(len(uses), func(i int) bool { return uses[i].start > byteOffset }) - 1
@@ -263,6 +262,7 @@ func analyze(ctx context.Context, entry string, fs engine.Fs, sources map[string
 		StaticOnly:            true,
 		OnVariableBinding:     trace.bound,
 		OnVariableDeclaration: trace.declared,
+		OnNamedReference:      trace.named,
 	}
 	scoped, err := lang.ScopeProgram(program, data, "")
 	if timings != nil {
@@ -318,15 +318,16 @@ func (s *solverCapture) Solve(ctx context.Context, data *unification.Data) (*uni
 }
 
 type binding struct {
-	use, target interfaces.Expr
+	span   Span
+	target interfaces.Node
 }
 
 type bindingTrace struct {
 	fs           engine.Fs
 	sources      map[string]*source
-	uses         map[interfaces.Expr]Span
+	uses         map[interfaces.Expr]Span // only variable values contribute solved types
 	bindings     []binding
-	declarations map[interfaces.Expr]declaration
+	declarations map[interfaces.Node]declaration
 }
 
 func newBindingTrace(fs engine.Fs, sources map[string]*source) *bindingTrace {
@@ -334,12 +335,13 @@ func newBindingTrace(fs engine.Fs, sources map[string]*source) *bindingTrace {
 		fs:           fs,
 		sources:      sources,
 		uses:         make(map[interfaces.Expr]Span),
-		declarations: make(map[interfaces.Expr]declaration),
+		declarations: make(map[interfaces.Node]declaration),
 	}
 }
 
 func (t *bindingTrace) bound(use, target interfaces.Expr) {
-	if _, exists := t.uses[use]; !exists {
+	span, exists := t.uses[use]
+	if !exists {
 		v, ok := use.(*ast.ExprVar)
 		if !ok {
 			return
@@ -352,9 +354,27 @@ func (t *bindingTrace) bound(use, target interfaces.Expr) {
 		if !ok || end <= start || !matchesUse(file.text[start:end], v.Name) {
 			return
 		}
-		t.uses[use] = Span{Path: path, Start: start, End: end}
+		span = Span{Path: path, Start: start, End: end}
+		t.uses[use] = span
 	}
-	t.bindings = append(t.bindings, binding{use, target})
+	t.bindings = append(t.bindings, binding{span, target})
+}
+
+func (t *bindingTrace) named(target interfaces.Node, name *interfaces.Textarea, isDeclaration bool) {
+	file, path, start, ok := t.start(name)
+	if !ok {
+		return
+	}
+	end, ok := file.offset(name.End())
+	if !ok || end <= start {
+		return
+	}
+	span := Span{Path: path, Start: start, End: end}
+	if isDeclaration {
+		t.recordDeclaration(target, declaration{span: span, tokenStart: start})
+	} else {
+		t.bindings = append(t.bindings, binding{span, target})
+	}
 }
 
 func (t *bindingTrace) declared(target interfaces.Expr, name string, location *interfaces.Textarea) {
@@ -372,7 +392,10 @@ func (t *bindingTrace) declared(target interfaces.Expr, name string, location *i
 		(end < len(file.text) && identifierByte(file.text[end])) {
 		return
 	}
-	decl := declaration{span: Span{Path: path, Start: start, End: end}, tokenStart: tokenStart}
+	t.recordDeclaration(target, declaration{span: Span{Path: path, Start: start, End: end}, tokenStart: tokenStart})
+}
+
+func (t *bindingTrace) recordDeclaration(target interfaces.Node, decl declaration) {
 	if previous, exists := t.declarations[target]; exists {
 		if previous.span != decl.span {
 			decl = declaration{}
@@ -404,7 +427,7 @@ func (t *bindingTrace) start(location *interfaces.Textarea) (*source, string, in
 func (t *bindingTrace) result(solution *unification.InvariantSolution) *Result {
 	groups := make(map[Span]Reference)
 	for _, binding := range t.bindings {
-		span := t.uses[binding.use]
+		span := binding.span
 		declaration := t.declarations[binding.target].span
 		if existing, seen := groups[span]; seen && existing.Declaration != declaration {
 			declaration = Span{}

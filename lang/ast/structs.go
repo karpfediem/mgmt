@@ -5292,7 +5292,7 @@ func (obj *StmtProg) importSystemScope(name string) (*interfaces.Scope, error) {
 		// init and validate the structure of the AST
 		// some of this might happen *after* interpolate in SetScope or later...
 		data := obj.data
-		if data.StaticOnly || data.OnVariableBinding != nil || data.OnVariableDeclaration != nil {
+		if data.StaticOnly || data.OnVariableBinding != nil || data.OnVariableDeclaration != nil || data.OnNamedReference != nil {
 			// This asset is not part of the importing source file,
 			// even though it inherits the importer's compiler context.
 			assetData := *data
@@ -5447,6 +5447,7 @@ func (obj *StmtProg) importScopeWithParsedInputs(input *inputs.ParsedInput, scop
 
 		OnVariableBinding:     obj.data.OnVariableBinding,
 		OnVariableDeclaration: obj.data.OnVariableDeclaration,
+		OnNamedReference:      obj.data.OnNamedReference,
 		StaticOnly:            obj.data.StaticOnly,
 		//World: obj.data.World, // TODO: do we need this?
 
@@ -5859,6 +5860,7 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 			if len(fnList) == 1 {
 				f := fnList[0].Func // local reference to avoid changing it in the loop...
 				// add to scope, (overwriting, aka shadowing is ok)
+				var target *ExprPoly
 
 				if loopScope.Iterated {
 					// XXX: ExprPoly or ExprTopLevel might
@@ -5873,7 +5875,7 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 					//	},
 					//}
 					// We reordered the nesting here to try and fix some bug.
-					loopScope.Functions[fn.Name] = &ExprPoly{
+					target = &ExprPoly{
 						Definition: newExprIterated(
 							fn.Name,
 							&ExprTopLevel{
@@ -5884,13 +5886,15 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 					}
 
 				} else {
-					loopScope.Functions[fn.Name] = &ExprPoly{ // XXX: is this ExprPoly approach optimal?
+					target = &ExprPoly{ // XXX: is this ExprPoly approach optimal?
 						Definition: &ExprTopLevel{
 							Definition:    f, // store the *ExprFunc
 							CapturedScope: capturedScope,
 						},
 					}
 				}
+				loopScope.Functions[fn.Name] = target
+				observeNamedReference(fn.data, target, fn.NameTextarea, true)
 
 				continue
 			}
@@ -5910,6 +5914,7 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 
 			// add to scope, (overwriting, aka shadowing is ok)
 			loopScope.Classes[class.Name] = class
+			observeNamedReference(class.data, class, class.NameTextarea, true)
 
 			continue
 		}
@@ -6310,9 +6315,10 @@ type StmtFunc struct {
 
 	data *interfaces.Data
 
-	Name string
-	Func interfaces.Expr
-	Type *types.Type
+	Name         string
+	NameTextarea *interfaces.Textarea // written name, if any
+	Func         interfaces.Expr
+	Type         *types.Type
 }
 
 // String returns a short representation of this statement.
@@ -6337,6 +6343,7 @@ func (obj *StmtFunc) Apply(fn func(interfaces.Node) error) error {
 func (obj *StmtFunc) Init(data *interfaces.Data) error {
 	obj.data = data
 	obj.Textarea.Setup(data)
+	obj.NameTextarea = setupNameTextarea(obj.NameTextarea, obj.Textarea)
 
 	if obj.Name == "" {
 		return fmt.Errorf("func name is empty")
@@ -6359,11 +6366,12 @@ func (obj *StmtFunc) Interpolate() (interfaces.Stmt, error) {
 	}
 
 	return &StmtFunc{
-		Textarea: obj.Textarea,
-		data:     obj.data,
-		Name:     obj.Name,
-		Func:     interpolated,
-		Type:     obj.Type,
+		Textarea:     obj.Textarea,
+		data:         obj.data,
+		Name:         obj.Name,
+		NameTextarea: obj.NameTextarea,
+		Func:         interpolated,
+		Type:         obj.Type,
 	}, nil
 }
 
@@ -6382,11 +6390,12 @@ func (obj *StmtFunc) Copy() (interfaces.Stmt, error) {
 		return obj, nil
 	}
 	return &StmtFunc{
-		Textarea: obj.Textarea,
-		data:     obj.data,
-		Name:     obj.Name,
-		Func:     fn,
-		Type:     obj.Type,
+		Textarea:     obj.Textarea,
+		data:         obj.data,
+		Name:         obj.Name,
+		NameTextarea: obj.NameTextarea,
+		Func:         fn,
+		Type:         obj.Type,
 	}, nil
 }
 
@@ -6521,9 +6530,10 @@ type StmtClass struct {
 	data  *interfaces.Data
 	scope *interfaces.Scope // store for referencing this later
 
-	Name string
-	Args []*interfaces.Arg // XXX: sam thinks we should name this Params and interfaces.Param
-	Body interfaces.Stmt   // probably a *StmtProg
+	Name         string
+	NameTextarea *interfaces.Textarea // written name, if any
+	Args         []*interfaces.Arg    // XXX: sam thinks we should name this Params and interfaces.Param
+	Body         interfaces.Stmt      // probably a *StmtProg
 }
 
 // String returns a short representation of this statement.
@@ -6548,6 +6558,7 @@ func (obj *StmtClass) Apply(fn func(interfaces.Node) error) error {
 func (obj *StmtClass) Init(data *interfaces.Data) error {
 	obj.data = data
 	obj.Textarea.Setup(data)
+	obj.NameTextarea = setupNameTextarea(obj.NameTextarea, obj.Textarea)
 
 	if obj.Name == "" {
 		return fmt.Errorf("class name is empty")
@@ -6582,12 +6593,13 @@ func (obj *StmtClass) Interpolate() (interfaces.Stmt, error) {
 	}
 
 	return &StmtClass{
-		Textarea: obj.Textarea,
-		data:     obj.data,
-		scope:    obj.scope,
-		Name:     obj.Name,
-		Args:     args, // ensure this has length == 0 instead of nil
-		Body:     interpolated,
+		Textarea:     obj.Textarea,
+		data:         obj.data,
+		scope:        obj.scope,
+		Name:         obj.Name,
+		NameTextarea: obj.NameTextarea,
+		Args:         args, // ensure this has length == 0 instead of nil
+		Body:         interpolated,
 	}, nil
 }
 
@@ -6611,12 +6623,13 @@ func (obj *StmtClass) Copy() (interfaces.Stmt, error) {
 		return obj, nil
 	}
 	return &StmtClass{
-		Textarea: obj.Textarea,
-		data:     obj.data,
-		scope:    obj.scope,
-		Name:     obj.Name,
-		Args:     args, // ensure this has length == 0 instead of nil
-		Body:     body,
+		Textarea:     obj.Textarea,
+		data:         obj.data,
+		scope:        obj.scope,
+		Name:         obj.Name,
+		NameTextarea: obj.NameTextarea,
+		Args:         args, // ensure this has length == 0 instead of nil
+		Body:         body,
 	}, nil
 }
 
@@ -6739,10 +6752,11 @@ type StmtInclude struct {
 	class *StmtClass   // copy of class that we're using
 	orig  *StmtInclude // original pointer to this
 
-	Name        string
-	Args        []interfaces.Expr
-	argsEnvKeys []*ExprIterated
-	Alias       string
+	Name         string
+	NameTextarea *interfaces.Textarea // written name, if any
+	Args         []interfaces.Expr
+	argsEnvKeys  []*ExprIterated
+	Alias        string
 }
 
 // String returns a short representation of this statement.
@@ -6778,6 +6792,7 @@ func (obj *StmtInclude) Apply(fn func(interfaces.Node) error) error {
 func (obj *StmtInclude) Init(data *interfaces.Data) error {
 	obj.data = data
 	obj.Textarea.Setup(data)
+	obj.NameTextarea = setupNameTextarea(obj.NameTextarea, obj.Textarea)
 
 	if obj.Name == "" {
 		return fmt.Errorf("include name is empty")
@@ -6809,15 +6824,16 @@ func (obj *StmtInclude) Interpolate() (interfaces.Stmt, error) {
 		orig = obj.orig
 	}
 	return &StmtInclude{
-		Textarea:    obj.Textarea,
-		data:        obj.data,
-		scope:       obj.scope,
-		class:       obj.class, // XXX: Should we copy this?
-		orig:        orig,
-		Name:        obj.Name,
-		Args:        args,
-		argsEnvKeys: obj.argsEnvKeys, // update this if we interpolate after SetScope
-		Alias:       obj.Alias,
+		Textarea:     obj.Textarea,
+		data:         obj.data,
+		scope:        obj.scope,
+		class:        obj.class, // XXX: Should we copy this?
+		orig:         orig,
+		Name:         obj.Name,
+		NameTextarea: obj.NameTextarea,
+		Args:         args,
+		argsEnvKeys:  obj.argsEnvKeys, // update this if we interpolate after SetScope
+		Alias:        obj.Alias,
 	}, nil
 }
 
@@ -6865,15 +6881,16 @@ func (obj *StmtInclude) Copy() (interfaces.Stmt, error) {
 		return obj, nil
 	}
 	return &StmtInclude{
-		Textarea:    obj.Textarea,
-		data:        obj.data,
-		scope:       obj.scope,
-		class:       newClass, // This seems necessary!
-		orig:        orig,
-		Name:        obj.Name,
-		Args:        args,
-		argsEnvKeys: obj.argsEnvKeys,
-		Alias:       obj.Alias,
+		Textarea:     obj.Textarea,
+		data:         obj.data,
+		scope:        obj.scope,
+		class:        newClass, // This seems necessary!
+		orig:         orig,
+		Name:         obj.Name,
+		NameTextarea: obj.NameTextarea,
+		Args:         args,
+		argsEnvKeys:  obj.argsEnvKeys,
+		Alias:        obj.Alias,
 	}, nil
 }
 
@@ -6964,6 +6981,7 @@ func (obj *StmtInclude) SetScope(scope *interfaces.Scope) error {
 	if !ok {
 		return fmt.Errorf("class scope of `%s` does not contain a class", obj.Name)
 	}
+	observeNamedReference(obj.data, class, obj.NameTextarea, false)
 
 	// Is it even possible for the signatures to not match?
 	if len(class.Args) != len(obj.Args) {
@@ -7050,7 +7068,11 @@ func (obj *StmtInclude) SetScope(scope *interfaces.Scope) error {
 	// recursion detection
 	newScope.Chain = append(newScope.Chain, obj.orig) // add stmt to list
 	newScope.Classes[obj.Name] = copied               // overwrite with new pointer
-	newScope.Iterated = scope.Iterated                // very important!
+	if copied != class {
+		// The instantiated class can itself be re-exported by an include alias.
+		observeNamedReference(copied.data, copied, copied.NameTextarea, true)
+	}
+	newScope.Iterated = scope.Iterated // very important!
 
 	// NOTE: This would overwrite the scope that was previously set here,
 	// which would break the scoping rules. Scopes are propagated into
@@ -10402,7 +10424,8 @@ type ExprCall struct {
 	V types.Value // stored result (set with SetValue)
 
 	// Name of the function to be called. We look for it in the scope.
-	Name string
+	Name         string
+	NameTextarea *interfaces.Textarea // written callee name, if any
 
 	// Args are the list of inputs to this function.
 	Args []interfaces.Expr // list of args in parsed order
@@ -10452,6 +10475,7 @@ func (obj *ExprCall) Apply(fn func(interfaces.Node) error) error {
 func (obj *ExprCall) Init(data *interfaces.Data) error {
 	obj.data = data
 	obj.Textarea.Setup(data)
+	obj.NameTextarea = setupNameTextarea(obj.NameTextarea, obj.Textarea)
 
 	if obj.Name == "" && obj.Anon == nil {
 		return fmt.Errorf("missing call name")
@@ -10506,13 +10530,14 @@ func (obj *ExprCall) Interpolate() (interfaces.Expr, error) {
 		typ:      obj.typ,
 		// XXX: Copy copies this, do we want to here as well? (or maybe
 		// we want to do it here, but not in Copy?)
-		expr: obj.expr,
-		orig: orig,
-		V:    obj.V,
-		Name: obj.Name,
-		Args: args,
-		Var:  obj.Var,
-		Anon: anon,
+		expr:         obj.expr,
+		orig:         orig,
+		V:            obj.V,
+		Name:         obj.Name,
+		NameTextarea: obj.NameTextarea,
+		Args:         args,
+		Var:          obj.Var,
+		Anon:         anon,
 	}, nil
 }
 
@@ -10573,17 +10598,18 @@ func (obj *ExprCall) Copy() (interfaces.Expr, error) {
 		return obj, nil
 	}
 	return &ExprCall{
-		Textarea: obj.Textarea,
-		data:     obj.data,
-		scope:    obj.scope,
-		typ:      obj.typ,
-		expr:     expr, // it seems that we need to copy this for it to work
-		orig:     orig,
-		V:        obj.V,
-		Name:     obj.Name,
-		Args:     args,
-		Var:      obj.Var,
-		Anon:     anon,
+		Textarea:     obj.Textarea,
+		data:         obj.data,
+		scope:        obj.scope,
+		typ:          obj.typ,
+		expr:         expr, // it seems that we need to copy this for it to work
+		orig:         orig,
+		V:            obj.V,
+		Name:         obj.Name,
+		NameTextarea: obj.NameTextarea,
+		Args:         args,
+		Var:          obj.Var,
+		Anon:         anon,
 	}, nil
 }
 
@@ -10743,6 +10769,7 @@ func (obj *ExprCall) SetScope(scope *interfaces.Scope, sctx map[string]interface
 		}
 		target = f
 	}
+	observeNamedReference(obj.data, target, obj.NameTextarea, false)
 
 	// NOTE: We previously used a findExprPoly helper function here.
 	if polymorphicTarget, isExprPoly := target.(*ExprPoly); isExprPoly {
@@ -11608,6 +11635,23 @@ func (obj *ExprVar) observeBinding(target interfaces.Expr) {
 func observeVariableDeclaration(data *interfaces.Data, target interfaces.Expr, name string, location *interfaces.Textarea) {
 	if data != nil && data.OnVariableDeclaration != nil && location.IsSet() && location.Path() != "" {
 		data.OnVariableDeclaration(target, name, location)
+	}
+}
+
+func setupNameTextarea(location *interfaces.Textarea, area interfaces.Textarea) *interfaces.Textarea {
+	if location == nil || !location.IsSet() {
+		return nil
+	}
+	// Inherit the node's source without mutating the shared name location.
+	line, col := location.Pos()
+	endLine, endCol := location.End()
+	area.Locate(line, col, endLine, endCol)
+	return &area
+}
+
+func observeNamedReference(data *interfaces.Data, target interfaces.Node, location *interfaces.Textarea, declaration bool) {
+	if data != nil && data.OnNamedReference != nil && location != nil && location.IsSet() && location.Path() != "" {
+		data.OnNamedReference(target, location, declaration)
 	}
 }
 
