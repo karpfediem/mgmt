@@ -36,8 +36,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -251,51 +249,83 @@ func TestServeVariableReferencesSnapshots(t *testing.T) {
 	}
 }
 
-func TestServeRejectsInvalidWorkspaceConfiguration(t *testing.T) {
+func TestServeWorkspaceRootFallback(t *testing.T) {
+	root := t.TempDir()
+	main := workspaceTestURI(filepath.Join(root, "launch.mcl"))
+	depPath := filepath.Join(root, "dep.mcl")
+	dep := workspaceTestURI(depPath)
+	writeWorkspaceSource(t, depPath, "$value = \"saved\"\n")
+	localRoot := workspaceTestURI(root)
 	for _, tt := range []struct {
 		name, params string
+		disk         bool
 	}{
-		{"remote root", `{"rootUri":"file://remote.example/project","initializationOptions":{"entrypoint":"main.mcl"}}`},
-		{"escaping entrypoint", `{"rootUri":"file:///project","initializationOptions":{"entrypoint":"../main.mcl"}}`},
-		{"absolute entrypoint", `{"rootUri":"file:///project","initializationOptions":{"entrypoint":"/project/main.mcl"}}`},
+		{"absent", `{}`, false},
+		{"remote file host", `{"rootUri":"file://remote.example/project"}`, false},
+		{"non-file folder", `{"workspaceFolders":[{"uri":"vscode-remote://host/project","name":"remote"}]}`, false},
+		{"missing root", fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(filepath.Join(root, "missing"))), false},
+		{"root URI", fmt.Sprintf(`{"rootUri":%q}`, localRoot), true},
+		{"null folders", fmt.Sprintf(`{"rootUri":%q,"workspaceFolders":null}`, localRoot), true},
+		{"empty folders", fmt.Sprintf(`{"rootUri":%q,"workspaceFolders":[]}`, localRoot), true},
+		{"ignore initialization options", fmt.Sprintf(`{"rootUri":%q,"initializationOptions":{"entrypoint":42}}`, localRoot), true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			replies := serveReferenceSessionWithParams(t, tt.params)
-			checkRPCError(t, replies["init"], `"init"`, -32602)
-		})
-	}
-}
-
-func TestServeRootURIWithoutEntrypointUsesOpenBuffers(t *testing.T) {
-	root := t.TempDir()
-	mainPath := filepath.Join(root, "main.mcl")
-	depPath := filepath.Join(root, "dep.mcl")
-	if err := os.WriteFile(depPath, []byte("$value = \"saved\"\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	fileURI := func(filename string) string { return (&url.URL{Scheme: "file", Path: filename}).String() }
-	main, dep := fileURI(mainPath), fileURI(depPath)
-	for _, tt := range []struct {
-		name, options string
-	}{
-		{"absent options", ""},
-		{"null options", `,"initializationOptions":null`},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			params := fmt.Sprintf(`{"rootUri":%q%s}`, fileURI(root), tt.options)
-			replies := serveReferenceSessionWithParams(t, params,
-				openReferenceDocument(main, 1, "import \"dep.mcl\" as dep\nif $dep.value {}\n"),
+			replies := serveReferenceSessionWithParams(t, tt.params,
+				openReferenceDocument(main, 1, "import \"dep.mcl\" as dep\nif $dep.value == $dep.value {}\n"),
 				referenceQuery("unopened", "definition", main, 1, 8),
 				openReferenceDocument(dep, 1, "$value = true\n"),
 				referenceQuery("open", "hover", main, 1, 8),
 				fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":%q}}}`, dep),
-				referenceQuery("closed", "definition", main, 1, 8),
+				referenceQuery("closed", "hover", main, 1, 8),
 			)
-			checkReferenceNull(t, replies["unopened"])
+			if reply := replies["init"]; reply.Error != nil || len(reply.Result) == 0 {
+				t.Fatalf("initialize: %+v", reply)
+			}
 			checkReferenceHover(t, replies["open"], "bool")
-			checkReferenceNull(t, replies["closed"])
+			if tt.disk {
+				checkReferenceLocation(t, replies["unopened"], dep, referenceLocation(dep, 0, 1, 6).Range)
+				checkReferenceHover(t, replies["closed"], "str")
+			} else {
+				checkReferenceNull(t, replies["unopened"])
+				checkReferenceNull(t, replies["closed"])
+			}
 		})
 	}
+}
+
+func TestServeWorkspaceFoldersTakePrecedence(t *testing.T) {
+	first, second, legacy := t.TempDir(), t.TempDir(), t.TempDir()
+	paths := []string{first, second, legacy}
+	for _, dir := range paths {
+		writeWorkspaceSource(t, filepath.Join(dir, "run.mcl"), "import \"dep.mcl\" as dep\nif $dep.value == $dep.value {}\n")
+		writeWorkspaceSource(t, filepath.Join(dir, "dep.mcl"), "$value = 42\n")
+	}
+	params := fmt.Sprintf(`{"rootUri":%q,"workspaceFolders":[{"uri":%q,"name":"first"},{"uri":"file://remote.example/project","name":"remote"},{"uri":%q,"name":"second"}]}`,
+		workspaceTestURI(legacy), workspaceTestURI(first), workspaceTestURI(second))
+	var queries []string
+	for i, dir := range paths {
+		queries = append(queries, referenceQuery(strconv.Itoa(i), "definition", workspaceTestURI(filepath.Join(dir, "run.mcl")), 1, 8))
+	}
+	replies := serveReferenceSessionWithParams(t, params, queries...)
+	for i, dir := range paths[:2] {
+		dep := workspaceTestURI(filepath.Join(dir, "dep.mcl"))
+		checkReferenceLocation(t, replies[strconv.Itoa(i)], dep, referenceLocation(dep, 0, 1, 6).Range)
+	}
+	checkReferenceNull(t, replies["2"])
+}
+
+func TestServeWorkspaceReportsOversizedQuery(t *testing.T) {
+	root := t.TempDir()
+	small, large := filepath.Join(root, "small.mcl"), filepath.Join(root, "large.mcl")
+	writeWorkspaceSource(t, small, "$value = true\nif $value {}\n")
+	writeWorkspaceSource(t, large, strings.Repeat("#", workspaceMaxSourceSize+1))
+	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
+	replies := serveReferenceSessionWithParams(t, params,
+		findReferenceQuery("oversized", workspaceTestURI(large), position{}, true),
+		referenceQuery("unrelated", "hover", workspaceTestURI(small), 1, 4),
+	)
+	checkRPCError(t, replies["oversized"], `"oversized"`, -32803)
+	checkReferenceHover(t, replies["unrelated"], "bool")
 }
 
 func openReferenceDocument(uri string, version int, text string) string {

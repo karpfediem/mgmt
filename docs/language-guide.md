@@ -28,32 +28,24 @@ not the return type of a call when the cursor is on its name. Builtins without
 an MCL source declaration have no reference list. A class body that is never
 included is not scoped, so its uses are not reported.
 
-By default the server analyzes the queried file as the entrypoint, using
-only the current text of open `.mcl` files to resolve its imports. Opening
-another file that imports the queried file does not add that file's uses to
-the results. Configure an entrypoint to find uses across a project.
+Open the project folder in your editor. The server uses the local folders
+reported by the editor in `workspaceFolders`, or its local `rootUri` when no
+local workspace folders are supplied. No project-specific LSP settings are
+needed. Without a usable local folder, the server resolves imports from open
+MCL buffers only.
 
-To analyze a project with one entrypoint, configure your LSP client to send
-the project directory as `rootUri` and a clean, root-relative `.mcl` path as
-`initializationOptions.entrypoint` in its `initialize` request. For example:
+Go to Definition, Hover, and Find All References work across local imports,
+including uses in programs that are not open. The server uses the compiler to
+resolve declarations and find all uses of the same declaration, rather than
+matching names across files. An unrelated program with errors does not
+prevent a valid result, and a use that resolves to different declarations in
+different programs does not jump to an arbitrary one.
 
-```json
-{
-  "rootUri": "file:///home/alice/my-project",
-  "initializationOptions": { "entrypoint": "config/main.mcl" }
-}
-```
-
-In this mode, Go to Definition, Hover, and Find All References use the
-configured entrypoint and its imports, even when you query a dependency.
-Unrelated `.mcl` files are not searched. Open `.mcl` buffers inside the
-project override their saved copies. The server reads other needed
-`.mcl` files and compiler-requested `metadata.yaml` from inside the project
-directory, without following symlinks below it, so a definition can point
-to a file that isn't open. Each query recomputes project analysis using the
-latest open buffers and saved files; closing a buffer discards its override.
-If the project cannot be loaded or scoped, the server does not switch back
-to open-buffer analysis.
+Open buffers override saved files; closing a buffer discards the override.
+The server checks for saved changes between requests, reads source and module
+metadata only inside the workspace folder, and does not follow symlinks.
+If the workspace exceeds the analysis limits, the server reports an error
+rather than presenting an incomplete reference list.
 
 The server does not run code, fetch modules, or apply configuration.
 

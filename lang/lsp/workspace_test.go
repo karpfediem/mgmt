@@ -49,7 +49,7 @@ import (
 )
 
 // A nested import, adapted from the analysis snapshot test, plus a function
-// whose parameter type is only known from the entrypoint's call.
+// whose parameter type is only known from the importing program's call.
 const (
 	workspaceMain = `import "sub/dep.mcl" as dep
 import "fmt"
@@ -83,7 +83,7 @@ func newWorkspaceFixture(t testing.TB) workspaceFixture {
 	root := filepath.Join(t.TempDir(), "workspace with spaces")
 	f := workspaceFixture{
 		root: root,
-		main: filepath.Join(root, "project", "main.mcl"),
+		main: filepath.Join(root, "project", "run.mcl"),
 		dep:  filepath.Join(root, "project", "sub", "dep.mcl"),
 		leaf: filepath.Join(root, "project", "sub", "inner.mcl"),
 	}
@@ -112,7 +112,7 @@ func workspaceTestURI(path string) string {
 }
 
 func (f workspaceFixture) initialize() string {
-	return fmt.Sprintf(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"rootUri":%q,"initializationOptions":{"entrypoint":"project/main.mcl"}}}`, workspaceTestURI(f.root))
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"rootUri":%q}}`, workspaceTestURI(f.root))
 }
 
 const workspaceInitialized = `{"jsonrpc":"2.0","method":"initialized","params":{}}`
@@ -253,15 +253,12 @@ func TestServeWorkspaceTrace(t *testing.T) {
 func TestServeWorkspaceFindReferences(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	dep, leaf := workspaceTestURI(f.dep), workspaceTestURI(f.leaf)
-	unrelated := workspaceTestURI(filepath.Join(filepath.Dir(f.main), "unrelated.mcl"))
 	send, receive := serveWorkspaceTrace(t)
 	send(t, f.initialize())
 	if reply := receive(t); string(reply.ID) != `"init"` || reply.Error != nil {
 		t.Fatalf("initialize: %+v", reply)
 	}
 	send(t, workspaceInitialized)
-	send(t, openReferenceDocument(unrelated, 1, "import \"sub/inner.mcl\" as inner\nif $inner.leaf {}\n"))
-	checkDiagnostics(t, receive(t), unrelated, "1")
 
 	query := func(id, uri string, cursor position, want ...location) {
 		t.Helper()
@@ -270,7 +267,6 @@ func TestServeWorkspaceFindReferences(t *testing.T) {
 	}
 	use := workspaceLocation(f.dep, 1, 9, 20)
 	query("disk", dep, position{1, 16}, use, workspaceLocation(f.leaf, 0, 1, 5))
-	query("outside-import-closure", unrelated, position{1, 13})
 
 	send(t, openReferenceDocument(leaf, 1, "# editor only\n$leaf = true\n"))
 	checkDiagnostics(t, receive(t), leaf, "1")
@@ -283,6 +279,125 @@ func TestServeWorkspaceFindReferences(t *testing.T) {
 	// No notification follows this edit to a closed transitive dependency.
 	writeWorkspaceSource(t, f.leaf, "# changed on disk\n\n$leaf = true\n")
 	query("external-edit", dep, position{1, 16}, use, workspaceLocation(f.leaf, 2, 1, 5))
+}
+
+func TestServeWorkspaceReferencesAcrossIndependentPrograms(t *testing.T) {
+	root := t.TempDir()
+	a, b := filepath.Join(root, "a.mcl"), filepath.Join(root, "b.mcl")
+	helper, shared := filepath.Join(root, "helper.mcl"), filepath.Join(root, "shared.mcl")
+	const programB = "import \"shared.mcl\" as two\nimport \"helper.mcl\" as lib\nprint [$two.value, $lib.value] {}\n"
+	for path, text := range map[string]string{
+		a:                                   "import \"shared.mcl\" as one\nimport \"helper.mcl\" as lib\nprint [$one.value, $lib.value] {}\n",
+		b:                                   programB,
+		helper:                              "import \"shared.mcl\" as dep\n$value = $dep.value\n",
+		shared:                              "$value = \"shared\"\n",
+		filepath.Join(root, "isolated.mcl"): "$value = \"different declaration\"\n",
+		filepath.Join(root, "other.mcl"):    "import \"isolated.mcl\" as one\nprint [$one.value] {}\n",
+		filepath.Join(root, "broken.mcl"):   "import \"shared.mcl\" as dep\nprint [$dep.value, $missing] {}\n",
+	} {
+		writeWorkspaceSource(t, path, text)
+	}
+	send, receive := serveWorkspaceTrace(t)
+	send(t, (workspaceFixture{root: root}).initialize())
+	if reply := receive(t); reply.Error != nil {
+		t.Fatalf("initialize: %+v", reply)
+	}
+	useA, useB := workspaceLocation(a, 2, 7, 17), workspaceLocation(b, 2, 7, 17)
+	useHelper, decl := workspaceLocation(helper, 1, 9, 19), workspaceLocation(shared, 0, 1, 6)
+	query := func(id, filename string, cursor position, include bool, want ...location) {
+		t.Helper()
+		send(t, findReferenceQuery(id, workspaceTestURI(filename), cursor, include))
+		checkReferenceLocations(t, receive(t), want...)
+	}
+	query("from-a", a, position{2, 9}, true, useA, useB, useHelper, decl)
+	query("from-declaration", shared, position{0, 0}, false, useA, useB, useHelper)
+
+	// B's closed file changes which declaration it uses without notifying LSP.
+	writeWorkspaceSource(t, b, "import \"isolated.mcl\" as two\nprint [$two.value] {}\n")
+	query("after-disk-edit", a, position{2, 9}, false, useA, useHelper)
+	bURI := workspaceTestURI(b)
+	send(t, openReferenceDocument(bURI, 1, programB))
+	checkDiagnostics(t, receive(t), bURI, "1")
+	query("overlay-restores-import", a, position{2, 9}, false, useA, useB, useHelper)
+	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":%q}}}`, bURI))
+	checkDiagnostics(t, receive(t), bURI, "")
+	query("close-restores-disk", a, position{2, 9}, false, useA, useHelper)
+}
+
+func TestServeWorkspaceDefinitionUsesMetadataOverlay(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "launch.mcl")
+	pkg := filepath.Join(root, "pkg")
+	export := filepath.Join(pkg, "nested", "export.mcl")
+	metadata := filepath.Join(pkg, "metadata.yaml")
+	fallback := filepath.Join(pkg, "main.mcl")
+	if err := os.MkdirAll(filepath.Dir(export), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeWorkspaceSource(t, app, "import \"pkg/\" as pkg\nprint [$pkg.value] {}\n")
+	writeWorkspaceSource(t, metadata, "main: nested/export.mcl\n")
+	writeWorkspaceSource(t, export, "$value = \"selected\"\n")
+	writeWorkspaceSource(t, fallback, "$value = \"fallback\"\n")
+	metaURI := workspaceTestURI(metadata)
+	appURI := workspaceTestURI(app)
+	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
+	replies := serveReferenceSessionWithParams(t, params,
+		referenceQuery("saved", "definition", appURI, 1, 8),
+		findReferenceQuery("closed-export", workspaceTestURI(export), position{0, 1}, false),
+		openReferenceDocument(metaURI, 1, "main: main.mcl\n"),
+		referenceQuery("overlay", "definition", appURI, 1, 8),
+		findReferenceQuery("old-export", workspaceTestURI(export), position{0, 1}, false),
+		openReferenceDocument(strings.Replace(metaURI, "file:///", "file://localhost/", 1), 1, "main: nested/export.mcl\n"),
+		referenceQuery("conflicting-overlays", "definition", appURI, 1, 8),
+	)
+	for id, path := range map[string]string{"saved": export, "overlay": fallback} {
+		want := workspaceLocation(path, 0, 1, 6)
+		checkReferenceLocation(t, replies[id], want.URI, want.Range)
+	}
+	checkReferenceLocations(t, replies["closed-export"], workspaceLocation(app, 1, 7, 17))
+	checkReferenceLocations(t, replies["old-export"])
+	checkReferenceNull(t, replies["conflicting-overlays"])
+}
+
+func TestServeWorkspaceDoesNotChooseAmbiguousDefinition(t *testing.T) {
+	root := t.TempDir()
+	sharedDir := filepath.Join(root, "shared")
+	if err := os.Mkdir(sharedDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	shared := filepath.Join(sharedDir, "bindings.mcl")
+	writeWorkspaceSource(t, filepath.Join(sharedDir, "metadata.yaml"), "main: bindings.mcl\n")
+	writeWorkspaceSource(t, shared, "import \"git://example.invalid/pkg\" as dep\n$value = $dep.value\n")
+	for _, dir := range []string{"a", "b"} {
+		project := filepath.Join(root, dir)
+		vendored := filepath.Join(project, "vendor", "example.invalid", "pkg")
+		if err := os.MkdirAll(vendored, 0755); err != nil {
+			t.Fatal(err)
+		}
+		writeWorkspaceSource(t, filepath.Join(project, "metadata.yaml"), "main: start.mcl\npath: vendor/\n")
+		writeWorkspaceSource(t, filepath.Join(project, "start.mcl"), "import \"../shared/\" as shared\nprint [$shared.value] {}\n")
+		writeWorkspaceSource(t, filepath.Join(vendored, "metadata.yaml"), "main: export.mcl\n")
+		writeWorkspaceSource(t, filepath.Join(vendored, "export.mcl"), "$value = \"same spelling and type\"\n")
+	}
+	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
+	sharedURI := workspaceTestURI(shared)
+	aURI := workspaceTestURI(filepath.Join(root, "a", "start.mcl"))
+	bURI := workspaceTestURI(filepath.Join(root, "b", "start.mcl"))
+	replies := serveReferenceSessionWithParams(t, params,
+		referenceQuery("a-caller", "definition", aURI, 1, 8),
+		referenceQuery("b-caller", "definition", bURI, 1, 8),
+		referenceQuery("ambiguous-use", "definition", sharedURI, 1, 10),
+		findReferenceQuery("ambiguous-references", sharedURI, position{1, 10}, true),
+		openReferenceDocument(workspaceTestURI(filepath.Join(root, "b", "metadata.yaml")), 1, "main: start.mcl\npath: absent/\n"),
+		referenceQuery("only-a-resolves", "definition", sharedURI, 1, 10),
+	)
+	sharedDecl := workspaceLocation(shared, 1, 1, 6)
+	checkReferenceLocation(t, replies["a-caller"], sharedDecl.URI, sharedDecl.Range)
+	checkReferenceLocation(t, replies["b-caller"], sharedDecl.URI, sharedDecl.Range)
+	checkReferenceNull(t, replies["ambiguous-use"])
+	checkReferenceLocations(t, replies["ambiguous-references"])
+	aExport := workspaceLocation(filepath.Join(root, "a", "vendor", "example.invalid", "pkg", "export.mcl"), 0, 1, 6)
+	checkReferenceLocation(t, replies["only-a-resolves"], aExport.URI, aExport.Range)
 }
 
 func TestServeWorkspaceCallableReferences(t *testing.T) {
@@ -441,7 +556,7 @@ func workspaceOracle(result *analysis.Result, files map[string]string, path stri
 // BenchmarkWorkspace measures logical sessions in one process, not process
 // startup or a cold OS cache. The RPC cases dispatch real JSON-RPC bodies and
 // include the server's framed writes, but not client transport or decoding.
-// The analysis cases isolate a request's compiler work on the same fixtures.
+// The analysis cases measure discovery separately from one compiler candidate.
 func BenchmarkWorkspace(b *testing.B) {
 	f := newWorkspaceFixture(b)
 	ctx := context.Background()
@@ -561,14 +676,23 @@ type workspaceBenchmarkCase struct {
 
 func benchmarkWorkspaceAnalysis(b *testing.B, f workspaceFixture, queryPath string, offset int, cases ...workspaceBenchmarkCase) {
 	ctx := context.Background()
-	var input, parse, scope, unify, index time.Duration
+	var discovery, input, parse, scope, unify, index time.Duration
+	var workspace workspaceIndex
+	roots := []string{f.root}
 	var result *analysis.Result
 	i := 0
 	b.ReportAllocs()
 	for b.Loop() {
 		var timings analysis.Timings
 		var err error
-		result, err = analysis.AnalyzeWorkspace(ctx, f.root, f.main, cases[i%len(cases)].overlays, &timings)
+		start := time.Now()
+		view := workspace.candidates(ctx, roots, cases[i%len(cases)].overlays, nil, queryPath)
+		if view == nil {
+			b.Fatal("workspace discovery returned no inputs")
+		}
+		compiler := analysis.NewWorkspaceSnapshot(view.root, view.sources, view.blocked)
+		discovery += time.Since(start)
+		result, err = compiler.Analyze(ctx, f.main, &timings)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -585,6 +709,7 @@ func benchmarkWorkspaceAnalysis(b *testing.B, f workspaceFixture, queryPath stri
 	if ref, ok := result.Lookup(queryPath, offset); !ok || ref.Type != cases[(i-1)%len(cases)].typ {
 		b.Fatalf("unexpected final analysis reference: %+v, found=%t", ref, ok)
 	}
+	b.ReportMetric(float64(discovery.Nanoseconds())/float64(b.N), "discovery-ns/op")
 	b.ReportMetric(float64(input.Nanoseconds())/float64(b.N), "input-ns/op")
 	b.ReportMetric(float64(parse.Nanoseconds())/float64(b.N), "parse-ns/op")
 	b.ReportMetric(float64(scope.Nanoseconds())/float64(b.N), "scope-ns/op")

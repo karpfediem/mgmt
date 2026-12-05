@@ -36,6 +36,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -104,35 +105,50 @@ func (r *Result) Lookup(path string, byteOffset int) (Reference, bool) {
 // declaration's bare name is included. An offset without a unique source
 // declaration returns no spans.
 func (r *Result) References(path string, byteOffset int, includeDeclaration bool) []Span {
-	var target Span
-	if use, ok := r.Lookup(path, byteOffset); ok {
-		target = use.Declaration
-	} else {
-		path = filepath.Clean(path)
-		for span, start := range r.declarations {
-			if span.Path == path && start <= byteOffset && byteOffset < span.End {
-				target = span
-				break
-			}
-		}
-	}
-	if target.Path == "" {
-		return nil
-	}
-
-	var spans []Span
-	if includeDeclaration {
-		spans = append(spans, target)
-	}
-	for path, uses := range r.uses {
-		for _, use := range uses {
-			if use.reference.Declaration == target {
-				spans = append(spans, Span{Path: path, Start: use.start, End: use.end})
-			}
-		}
-	}
+	target, _ := r.ReferenceTarget(path, byteOffset)
+	spans := slices.Collect(r.ReferencesTo(target, includeDeclaration))
 	slices.SortFunc(spans, compareSpans)
 	return spans
+}
+
+// ReferenceTarget resolves a use or declaration to its written declaration.
+// A zero span with found=true denotes a known use without a unique source
+// declaration; found=false means no indexed occurrence at the offset.
+func (r *Result) ReferenceTarget(path string, byteOffset int) (Span, bool) {
+	if use, ok := r.Lookup(path, byteOffset); ok {
+		return use.Declaration, true
+	}
+	path = filepath.Clean(path)
+	for span, start := range r.declarations {
+		if span.Path == path && start <= byteOffset && byteOffset < span.End {
+			return span, true
+		}
+	}
+	return Span{}, false
+}
+
+// ReferencesTo iterates over uses of a specific written declaration in
+// unspecified order. It identifies the declaration by its source span rather
+// than its spelling or an AST identity. The optional declaration is included
+// only if this analysis indexed it.
+func (r *Result) ReferencesTo(target Span, includeDeclaration bool) iter.Seq[Span] {
+	return func(yield func(Span) bool) {
+		if target.Path == "" {
+			return
+		}
+		if includeDeclaration {
+			if _, found := r.declarations[target]; found && !yield(target) {
+				return
+			}
+		}
+		for path, uses := range r.uses {
+			for _, use := range uses {
+				if use.reference.Declaration == target && !yield(Span{Path: path, Start: use.start, End: use.end}) {
+					return
+				}
+			}
+		}
+	}
 }
 
 func compareSpans(a, b Span) int {
@@ -156,12 +172,12 @@ func (r *Result) Source(path string) (string, bool) {
 	return file.text, true
 }
 
-// Timings measures non-overlapping wall-clock durations for AnalyzeWorkspace.
-// Input includes workspace setup and loading the entrypoint. Parse includes all
-// LexParser calls, including imports. Scope includes compiler setup, expansion,
-// resolving and reading imports (except their LexParser calls), and collecting
-// bindings. Unify includes solver setup, type checking and writeback. Index
-// includes building the returned source index from compiler observations.
+// Timings measures non-overlapping wall-clock durations for workspace
+// analysis. Input includes workspace setup and loading the entry file. Parse
+// includes all LexParser calls, including imports. Scope includes compiler
+// setup, expansion, resolving and reading imports (except their LexParser
+// calls), and collecting bindings. Unify includes solver setup, type checking
+// and writeback. Index includes building the returned source index.
 type Timings struct {
 	Input, Parse, Scope, Unify, Index time.Duration
 }

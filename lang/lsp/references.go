@@ -30,14 +30,17 @@
 package lsp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/purpleidea/mgmt/lang/analysis"
+	"github.com/purpleidea/mgmt/lang/interfaces"
 )
 
 // localFilePath decodes a local file URI without consulting the filesystem.
@@ -57,26 +60,34 @@ func localFilePath(uri string) string {
 
 // documentPath maps local MCL file URIs to logical compiler paths.
 func documentPath(uri string) string {
+	filename := inputPath(uri)
+	if path.Ext(filename) != interfaces.DotFileNameExtension {
+		return ""
+	}
+	return filename
+}
+
+func inputPath(uri string) string {
 	filename := localFilePath(uri)
-	if path.Ext(filename) != ".mcl" {
+	if !workspaceSourceName(filename) {
 		return ""
 	}
 	return path.Clean(filename)
 }
 
-type referenceProject struct {
-	root, entry string
-}
-
-func (p *referenceProject) contains(filename string) bool {
-	suffix, ok := strings.CutPrefix(filename, p.root)
-	return ok && suffix != "" && (p.root == "/" || suffix[0] == '/')
+func inputDiagnostics(filename, text string) []diagnostic {
+	if path.Base(filename) == interfaces.MetadataFilename {
+		return nil // YAML is a compiler input, not an MCL source buffer.
+	}
+	return syntaxDiagnostics(text)
 }
 
 type referenceSnapshot struct {
-	files   map[string]string
-	uris    map[string]string
-	results map[string]*analysis.Result
+	files       map[string]string
+	uris        map[string]string
+	ambiguous   map[string]bool
+	hasMetadata bool
+	results     map[string]*analysis.Result
 }
 
 func (s *server) snapshot() *referenceSnapshot {
@@ -87,25 +98,41 @@ func (s *server) snapshot() *referenceSnapshot {
 		files: make(map[string]string),
 		uris:  make(map[string]string),
 	}
-	if s.project == nil {
-		snapshot.results = make(map[string]*analysis.Result)
-	}
 	for uri, doc := range s.documents {
-		if doc.path == "" || s.project != nil && !s.project.contains(doc.path) {
+		if doc.path == "" {
 			continue
 		}
 		if _, duplicate := snapshot.uris[doc.path]; duplicate {
 			// Aliases with separate open buffers cannot safely share one
 			// compiler path. Don't pick a snapshot based on map order.
-			snapshot.uris[doc.path] = ""
+			if snapshot.ambiguous == nil {
+				snapshot.ambiguous = make(map[string]bool)
+			}
+			snapshot.ambiguous[doc.path] = true
 			delete(snapshot.files, doc.path)
 			continue
 		}
 		snapshot.uris[doc.path] = uri
 		snapshot.files[doc.path] = doc.text
+		if path.Base(doc.path) == interfaces.MetadataFilename {
+			snapshot.hasMetadata = true
+		}
 	}
 	s.references = snapshot
 	return snapshot
+}
+
+func (s *referenceSnapshot) openMCL() map[string]string {
+	if !s.hasMetadata {
+		return s.files
+	}
+	files := make(map[string]string, len(s.files))
+	for filename, text := range s.files {
+		if path.Ext(filename) == interfaces.DotFileNameExtension {
+			files[filename] = text
+		}
+	}
+	return files
 }
 
 type location struct {
@@ -147,7 +174,10 @@ func (s *server) referenceRequest(ctx context.Context, method string, id, params
 		}
 		includeDeclaration = *referenceContext.IncludeDeclaration
 	}
-	result := s.reference(ctx, method, p.TextDocument.URI, position{*p.Position.Line, *p.Position.Character}, includeDeclaration)
+	result, failure := s.reference(ctx, method, p.TextDocument.URI, position{*p.Position.Line, *p.Position.Character}, includeDeclaration)
+	if failure != nil {
+		return s.fail(id, failure.Code, failure.Message)
+	}
 	if result == nil {
 		if method == "textDocument/references" {
 			result = []location{}
@@ -158,57 +188,47 @@ func (s *server) referenceRequest(ctx context.Context, method string, id, params
 	return writeFrame(s.out, response{JSONRPC: jsonRPCVersion, ID: id, Result: result})
 }
 
-func (s *server) reference(ctx context.Context, method, uri string, pos position, includeDeclaration bool) any {
-	if s.project != nil {
-		return s.projectReference(ctx, method, uri, pos, includeDeclaration)
-	}
-	doc := s.documents[uri]
-	if doc.path == "" {
-		return nil
-	}
-	offset, ok := offsetAt(doc.text, pos)
-	if !ok {
-		return nil
+func (s *server) reference(ctx context.Context, method, uri string, pos position, includeDeclaration bool) (any, *responseError) {
+	filename := documentPath(uri)
+	if filename == "" {
+		return nil, nil
 	}
 	snapshot := s.snapshot()
-	if snapshot.uris[doc.path] != uri {
-		return nil
+	if snapshot.ambiguous[filename] {
+		return nil, nil
 	}
-	result, analyzed := snapshot.results[doc.path]
+	if len(s.roots) != 0 {
+		workspace := s.workspace.candidates(ctx, s.roots, snapshot.files, snapshot.ambiguous, filename)
+		if workspace != nil {
+			if workspace.incomplete {
+				return nil, &responseError{Code: codeRequestFailed, Message: "Workspace analysis limit exceeded"}
+			}
+			return workspaceReference(ctx, workspace, method, filename, pos, includeDeclaration), nil
+		}
+	}
+	if snapshot.uris[filename] != uri {
+		return nil, nil
+	}
+	doc := s.documents[uri]
+	offset, ok := offsetAt(doc.text, pos)
+	if !ok {
+		return nil, nil
+	}
+	if snapshot.results == nil {
+		snapshot.results = make(map[string]*analysis.Result)
+	}
+	result, analyzed := snapshot.results[filename]
 	if !analyzed {
 		// A type-check error can still leave valid variable bindings.
 		// A parse or scope error leaves no result for this snapshot.
-		result, _ = analysis.Analyze(ctx, doc.path, snapshot.files)
-		snapshot.results[doc.path] = result
+		result, _ = analysis.Analyze(ctx, filename, snapshot.openMCL())
+		snapshot.results[filename] = result
 	}
-	return s.referenceAt(result, snapshot, method, doc.path, offset, includeDeclaration)
+	return openReferenceAt(result, snapshot, method, filename, offset, includeDeclaration), nil
 }
 
-func (s *server) projectReference(ctx context.Context, method, uri string, pos position, includeDeclaration bool) any {
-	filename := documentPath(uri)
-	if !s.project.contains(filename) {
-		return nil
-	}
-	snapshot := s.snapshot()
-	if openURI, open := snapshot.uris[filename]; open && openURI == "" {
-		return nil
-	}
-	// Saved dependencies can change without an LSP notification. Never
-	// reuse a project result or analyze the buffer as a separate entrypoint.
-	result, _ := analysis.AnalyzeWorkspace(ctx, s.project.root, s.project.entry, snapshot.files, nil)
-	if result == nil {
-		return nil
-	}
-	for filename, openURI := range snapshot.uris {
-		if openURI != "" {
-			continue
-		}
-		if _, used := result.Source(filename); used {
-			// A saved copy cannot stand in for conflicting open buffers.
-			return nil
-		}
-	}
-	text, found := result.Source(filename)
+func workspaceReference(ctx context.Context, workspace *workspaceDiscovery, method, filename string, pos position, includeDeclaration bool) any {
+	text, found := workspace.sources[filename]
 	if !found {
 		return nil
 	}
@@ -216,36 +236,142 @@ func (s *server) projectReference(ctx context.Context, method, uri string, pos p
 	if !ok {
 		return nil
 	}
-	return s.referenceAt(result, snapshot, method, filename, offset, includeDeclaration)
+	compiler := analysis.NewWorkspaceSnapshot(workspace.root, workspace.sources, workspace.blocked)
+	isReferences := method == "textDocument/references"
+	isHover := method == "textDocument/hover"
+	var target analysis.Span
+	var typ string
+	var indexed bool
+	var pending []*analysis.Result
+	var spans map[analysis.Span]struct{}
+	var seen map[string]bool
+	if isReferences {
+		seen = make(map[string]bool, len(workspace.entries))
+		spans = make(map[analysis.Span]struct{})
+	}
+	collect := func(result *analysis.Result) {
+		for span := range result.ReferencesTo(target, includeDeclaration) {
+			spans[span] = struct{}{}
+		}
+	}
+	for _, entry := range workspace.entries {
+		if isReferences {
+			seen[entry] = true
+		}
+		result, _ := compiler.Analyze(ctx, entry, nil)
+		if result == nil {
+			continue
+		}
+		var current analysis.Span
+		var ok bool
+		if isReferences {
+			current, ok = result.ReferenceTarget(filename, offset)
+		} else {
+			var ref analysis.Reference
+			ref, ok = result.Lookup(filename, offset)
+			current = ref.Declaration
+			if isHover && ref.Type != "" {
+				if typ != "" && typ != ref.Type {
+					return nil // different callers inferred different types
+				}
+				typ = ref.Type
+			}
+		}
+		if !ok {
+			if isReferences {
+				pending = append(pending, result)
+			}
+			continue
+		}
+		if indexed && current != target {
+			return nil // there is no unique declaration across the callers
+		}
+		target, indexed = current, true
+		if isReferences {
+			collect(result)
+		}
+	}
+	if isHover {
+		return typeHover(typ)
+	}
+	if target.Path == "" {
+		return nil
+	}
+	if !isReferences {
+		uri, text := workspaceSource(workspace, target.Path)
+		if uri == "" {
+			return nil
+		}
+		return locationAt(uri, text, target, 0, position{})
+	}
+	for _, result := range pending {
+		collect(result)
+	}
+	if target.Path != filename {
+		// The queried file may be just one of several independent programs
+		// using this declaration. Search from the declaration, not just the use.
+		for _, entry := range workspace.entriesFor(target.Path) {
+			if seen[entry] {
+				continue
+			}
+			if result, _ := compiler.Analyze(ctx, entry, nil); result != nil {
+				collect(result)
+			}
+		}
+	}
+	ordered := make([]analysis.Span, 0, len(spans))
+	for span := range spans {
+		ordered = append(ordered, span)
+	}
+	slices.SortFunc(ordered, func(a, b analysis.Span) int {
+		if c := cmp.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Start, b.Start); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.End, b.End)
+	})
+	return referenceLocations(ordered, func(path string) (string, string) {
+		return workspaceSource(workspace, path)
+	})
 }
 
-func (s *server) referenceAt(result *analysis.Result, snapshot *referenceSnapshot, method, filename string, offset int, includeDeclaration bool) any {
+func workspaceSource(workspace *workspaceDiscovery, filename string) (string, string) {
+	text, found := workspace.sources[filename]
+	if !found {
+		return "", ""
+	}
+	return (&url.URL{Scheme: "file", Path: filename}).String(), text
+}
+
+func openReferenceAt(result *analysis.Result, snapshot *referenceSnapshot, method, filename string, offset int, includeDeclaration bool) any {
 	if result == nil {
 		return nil
 	}
+	source := func(path string) (string, string) {
+		return snapshot.uris[path], snapshot.files[path]
+	}
 	if method == "textDocument/references" {
 		spans := result.References(filename, offset, includeDeclaration)
-		return s.referenceLocations(result, snapshot, spans)
+		return referenceLocations(spans, source)
 	}
 	ref, found := result.Lookup(filename, offset)
 	if !found {
 		return nil
 	}
 	if method == "textDocument/hover" {
-		if ref.Type == "" {
-			return nil
-		}
-		return hover{Contents: markupContent{Kind: "plaintext", Value: ref.Type}}
+		return typeHover(ref.Type)
 	}
 	span := ref.Declaration
-	uri, text := s.referenceSource(result, snapshot, span.Path)
+	uri, text := source(span.Path)
 	if uri == "" {
 		return nil
 	}
 	return locationAt(uri, text, span, 0, position{})
 }
 
-func (s *server) referenceLocations(result *analysis.Result, snapshot *referenceSnapshot, spans []analysis.Span) []location {
+func referenceLocations(spans []analysis.Span, source func(string) (string, string)) []location {
 	locations := make([]location, 0, len(spans))
 	var filename, uri, text string
 	var previous int
@@ -254,7 +380,7 @@ func (s *server) referenceLocations(result *analysis.Result, snapshot *reference
 	for _, span := range spans {
 		if span.Path != filename {
 			filename = span.Path
-			uri, text = s.referenceSource(result, snapshot, filename)
+			uri, text = source(filename)
 			previous, pos = 0, position{}
 		}
 		if uri == "" {
@@ -267,22 +393,11 @@ func (s *server) referenceLocations(result *analysis.Result, snapshot *reference
 	return locations
 }
 
-func (s *server) referenceSource(result *analysis.Result, snapshot *referenceSnapshot, filename string) (string, string) {
-	uri := snapshot.uris[filename]
-	if s.project != nil {
-		if !s.project.contains(filename) {
-			return "", ""
-		}
-		uri = (&url.URL{Scheme: "file", Path: filename}).String()
+func typeHover(typ string) any {
+	if typ == "" {
+		return nil
 	}
-	if uri == "" {
-		return "", ""
-	}
-	text, found := result.Source(filename)
-	if !found {
-		return "", ""
-	}
-	return uri, text
+	return hover{Contents: markupContent{Kind: "plaintext", Value: typ}}
 }
 
 func locationAt(uri, text string, span analysis.Span, previous int, pos position) location {

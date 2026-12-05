@@ -1,0 +1,350 @@
+// Mgmt
+// Copyright (C) James Shubin and the project contributors
+// Written by James Shubin <james@shubin.ca> and the project contributors
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+//
+// Additional permission under GNU GPL version 3 section 7
+//
+// If you modify this program, or any covered work, by linking or combining it
+// with embedded mcl code and modules (and that the embedded mcl code and
+// modules which link with this program, contain a copy of their source code in
+// the authoritative form) containing parts covered by the terms of any other
+// license, the licensors of this program grant you additional permission to
+// convey the resulting work. Furthermore, the licensors of this program grant
+// the original author, James Shubin, additional permission to update this
+// additional permission if he deems it necessary to achieve the goals of this
+// additional permission.
+
+package lsp
+
+import (
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/purpleidea/mgmt/lang/interfaces"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	workspaceMaxScanEntries = 32_768
+	workspaceMaxProbes      = 65_536
+	workspaceMaxSourceSize  = 2 << 20
+	workspaceMaxSourceBytes = 64 << 20
+)
+
+// workspaceIndex keeps only the last workspace's inputs. A request takes a
+// fresh view of directory entries and file identities before reusing saved
+// contents; open buffers reuse syntax only while their text is unchanged.
+type workspaceIndex struct {
+	root  string
+	saved map[string]workspaceSavedInput
+	open  map[string]*workspaceSyntax
+}
+
+type workspaceSavedInput struct {
+	info fs.FileInfo
+	file *workspaceSyntax
+}
+
+type workspacePathInfo struct {
+	info fs.FileInfo
+	err  error
+}
+
+type workspaceInputs struct {
+	ctx          context.Context
+	root         *os.Root
+	overlay      map[string]string
+	ambiguous    map[string]bool
+	previous     map[string]workspaceSavedInput
+	saved        map[string]workspaceSavedInput
+	previousOpen map[string]*workspaceSyntax
+	open         map[string]*workspaceSyntax
+	stats        map[string]workspacePathInfo
+	parsed       map[string]*workspaceSyntax
+	sources      map[string]string
+	blocked      map[string]bool
+	oversized    map[string]bool
+	remaining    int // source bytes, including overlays and cache hits
+	incomplete   bool
+}
+
+func workspacePathWithin(root, name string) bool {
+	return filepath.IsAbs(name) && strings.HasPrefix(name, root+string(filepath.Separator)) && !strings.ContainsRune(name, 0)
+}
+
+func workspaceSourceName(name string) bool {
+	return filepath.Ext(name) == interfaces.DotFileNameExtension || filepath.Base(name) == interfaces.MetadataFilename
+}
+
+func openDiscoveryRoot(roots []string, target string) *os.Root {
+	var matching []string
+	for _, root := range roots {
+		root = filepath.Clean(root)
+		// A volume root is not a useful navigation boundary: it can contain
+		// devices and arbitrarily large system and administrative trees.
+		if filepath.Dir(root) == root || !workspacePathWithin(root, target) {
+			continue
+		}
+		matching = append(matching, root)
+	}
+	slices.SortFunc(matching, func(a, b string) int { return len(b) - len(a) })
+	for _, name := range matching {
+		info, err := statDiscoveryRoot(name)
+		if err != nil {
+			continue
+		}
+		root, err := os.OpenRoot(name)
+		if err != nil {
+			continue
+		}
+		if actual, err := root.Stat("."); err == nil && os.SameFile(info, actual) {
+			return root
+		}
+		root.Close()
+	}
+	return nil
+}
+
+// Check the explicitly requested root and its ancestors without accepting a
+// symlink as a name for a different workspace.
+func statDiscoveryRoot(name string) (fs.FileInfo, error) {
+	if parent := filepath.Dir(name); parent != name {
+		if _, err := statDiscoveryRoot(parent); err != nil {
+			return nil, err
+		}
+	}
+	info, err := os.Lstat(name)
+	if err == nil && !info.IsDir() {
+		return nil, fs.ErrPermission
+	}
+	return info, err
+}
+
+func (w *workspaceInputs) relative(name string) string {
+	return strings.TrimPrefix(name, w.root.Name()+string(filepath.Separator))
+}
+
+func (w *workspaceInputs) stat(name string) (fs.FileInfo, error) {
+	if p, ok := w.stats[name]; ok {
+		return p.info, p.err
+	}
+	if err := w.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !workspacePathWithin(w.root.Name(), name) {
+		return nil, fs.ErrPermission
+	}
+	if len(w.stats) >= workspaceMaxProbes {
+		w.incomplete = true
+		return nil, fs.ErrPermission
+	}
+
+	var p workspacePathInfo
+	if parent := filepath.Dir(name); parent != w.root.Name() {
+		info, err := w.stat(parent)
+		if err == nil && !info.IsDir() {
+			err = fs.ErrPermission
+		}
+		p.err = err
+	}
+	if p.err == nil {
+		p.info, p.err = w.root.Lstat(w.relative(name))
+	}
+	w.stats[name] = p
+	return p.info, p.err
+}
+
+func (w *workspaceInputs) read(name string) *workspaceSyntax {
+	if !workspacePathWithin(w.root.Name(), name) || !workspaceSourceName(name) {
+		return nil
+	}
+	if file, ok := w.parsed[name]; ok {
+		return file
+	}
+	if w.ctx.Err() != nil {
+		return nil
+	}
+	if len(w.parsed) >= workspaceMaxProbes {
+		w.incomplete = true
+		return nil
+	}
+
+	file := w.readInput(name)
+	w.parsed[name] = file
+	if file != nil {
+		w.remaining -= len(file.text)
+		w.sources[name] = file.text
+	}
+	return file
+}
+
+func (w *workspaceInputs) readInput(name string) *workspaceSyntax {
+	info, err := w.stat(name)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	text, open := w.overlay[name]
+	if w.ambiguous[name] || info != nil && !info.Mode().IsRegular() {
+		// An existing but invalid metadata file must not cause a directory
+		// import to fall back to main.mcl (or to a lower-priority module).
+		w.blocked[name] = true
+		return nil
+	}
+	if open {
+		if len(text) > workspaceMaxSourceSize {
+			w.oversized[name] = true
+			w.blocked[name] = true
+			return nil
+		}
+		if len(text) > w.remaining {
+			w.incomplete = true
+			w.blocked[name] = true
+			return nil
+		}
+		file := w.previousOpen[name]
+		if file == nil || file.text != text {
+			file = parseWorkspaceSyntax(name, text)
+		}
+		w.open[name] = file
+		return file
+	}
+	if info == nil {
+		return nil
+	}
+	if info.Size() > workspaceMaxSourceSize {
+		w.oversized[name] = true
+		w.blocked[name] = true
+		return nil
+	}
+	if info.Size() > int64(w.remaining) {
+		w.incomplete = true
+		w.blocked[name] = true
+		return nil
+	}
+	limit := min(workspaceMaxSourceSize, w.remaining)
+
+	previous := w.previous[name]
+	if previous.file != nil && unchangedWorkspaceFile(previous.info, info) {
+		w.saved[name] = previous
+		return previous.file
+	}
+	// O_NONBLOCK prevents waiting on a FIFO substituted since Lstat;
+	// O_NOFOLLOW rejects a substituted leaf symlink. os.Root confines
+	// resolution even if an ancestor changes while opening the file.
+	f, err := w.root.OpenFile(w.relative(name), os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		w.blocked[name] = true
+		return nil
+	}
+	defer f.Close()
+	actual, err := f.Stat()
+	if err != nil || !actual.Mode().IsRegular() || !os.SameFile(info, actual) {
+		w.blocked[name] = true
+		return nil
+	}
+	b, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil || len(b) > limit {
+		w.incomplete = w.incomplete || len(b) > w.remaining
+		if len(b) > workspaceMaxSourceSize {
+			w.oversized[name] = true
+		}
+		w.blocked[name] = true
+		return nil
+	}
+	text = string(b)
+	file := previous.file
+	if file == nil || file.text != text {
+		file = parseWorkspaceSyntax(name, text)
+	}
+	w.saved[name] = workspaceSavedInput{info: actual, file: file}
+	return file
+}
+
+func unchangedWorkspaceFile(a, b fs.FileInfo) bool {
+	if !os.SameFile(a, b) || a.Size() != b.Size() || !a.ModTime().Equal(b.ModTime()) {
+		return false
+	}
+	return sameWorkspaceChangeTime(a, b)
+}
+
+// walk inventories candidate entry names, never following symlinks. Imports
+// may explicitly name a source in a directory that isn't inventoried here.
+func (w *workspaceInputs) walk(limit int) []string {
+	type directory struct {
+		name string
+		info fs.FileInfo
+	}
+	queue := []directory{{name: w.root.Name()}}
+	modules := filepath.Join(w.root.Name(), interfaces.ModuleDirectory)
+	var entries []string
+	remaining := limit
+	for len(queue) > 0 && remaining > 0 && !w.incomplete && w.ctx.Err() == nil {
+		dir := queue[0]
+		queue = queue[1:]
+		w.walkDirectory(dir.name, dir.info, &remaining, func(name string, entry fs.DirEntry) {
+			if entry.Type()&fs.ModeSymlink != 0 {
+				return
+			}
+			if entry.IsDir() {
+				if strings.HasPrefix(entry.Name(), ".") || entry.Name() == "node_modules" || entry.Name() == "vendor" || name == modules {
+					return
+				}
+				info, err := w.stat(name)
+				if err == nil && info.IsDir() {
+					queue = append(queue, directory{name: name, info: info})
+				}
+			} else if entry.Type().IsRegular() && workspaceSourceName(name) {
+				entries = append(entries, name)
+			}
+		})
+	}
+	if remaining == 0 {
+		w.incomplete = true
+	}
+	return entries
+}
+
+func (w *workspaceInputs) walkDirectory(name string, expected fs.FileInfo, remaining *int, visit func(string, fs.DirEntry)) {
+	rel := "."
+	if name != w.root.Name() {
+		rel = w.relative(name)
+	}
+	f, err := w.root.OpenFile(rel, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	actual, err := f.Stat()
+	if err != nil || expected != nil && !os.SameFile(expected, actual) {
+		return
+	}
+	for *remaining > 0 && w.ctx.Err() == nil {
+		batch, err := f.ReadDir(min(256, *remaining))
+		*remaining -= len(batch)
+		for _, entry := range batch {
+			visit(filepath.Join(name, entry.Name()), entry)
+		}
+		if err != nil || len(batch) == 0 {
+			return
+		}
+	}
+}

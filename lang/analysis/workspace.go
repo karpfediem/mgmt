@@ -77,17 +77,70 @@ func AnalyzeWorkspace(ctx context.Context, root, entry string, overlays map[stri
 		return nil, err
 	}
 	defer workspace.root.Close()
-	modules := filepath.Join(workspace.root.Name(), interfaces.ModuleDirectory) + string(filepath.Separator)
-	return analyze(ctx, entry, util.NewIOFs(workspace), workspace.sources, modules, timings, started)
+	return workspace.analyze(ctx, entry, timings, started)
+}
+
+// WorkspaceSnapshot is an immutable view of local compiler inputs. A compiler
+// invocation can only read inputs in this view and indexes only what it opens.
+type WorkspaceSnapshot struct {
+	root    string
+	files   map[string]string
+	blocked map[string]bool
+	dirs    map[string]struct{}
+}
+
+// NewWorkspaceSnapshot uses already captured .mcl and metadata.yaml inputs;
+// it never reads the host filesystem. Root and file keys must be clean,
+// absolute paths. Blocked inputs exist but cannot be opened, so a resolver
+// does not mistake them for missing files. The maps must remain immutable.
+func NewWorkspaceSnapshot(root string, files map[string]string, blocked map[string]bool) *WorkspaceSnapshot {
+	snapshot := &WorkspaceSnapshot{root: root, files: files, blocked: blocked, dirs: make(map[string]struct{})}
+	for path := range files {
+		addWorkspaceDirs(snapshot.dirs, root, path)
+	}
+	for path := range blocked {
+		addWorkspaceDirs(snapshot.dirs, root, path)
+	}
+	return snapshot
+}
+
+// Analyze runs the regular compiler on one entry and its imports in this
+// snapshot. As with AnalyzeWorkspace, type errors can leave usable bindings.
+func (s *WorkspaceSnapshot) Analyze(ctx context.Context, entry string, timings *Timings) (*Result, error) {
+	started := timings.start()
+	if timings != nil {
+		*timings = Timings{}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, ok := s.files[entry]; !ok || !workspaceInput(entry) {
+		return nil, fmt.Errorf("entry %q is not in the workspace snapshot", entry)
+	}
+	workspace := &workspaceFS{
+		rootPath: s.root,
+		overlays: s.files,
+		blocked:  s.blocked,
+		dirs:     s.dirs,
+		sources:  make(map[string]*source),
+	}
+	return workspace.analyze(ctx, entry, timings, started)
+}
+
+func (w *workspaceFS) analyze(ctx context.Context, entry string, timings *Timings, started time.Time) (*Result, error) {
+	modules := filepath.Join(w.rootPath, interfaces.ModuleDirectory) + string(filepath.Separator)
+	return analyze(ctx, entry, util.NewIOFs(w), w.sources, modules, timings, started)
 }
 
 // workspaceFS adapts compiler paths (through util.NewIOFs) to one open root.
 // The path supplied by NewIOFs is relative to the logical filesystem root, not
 // the workspace root. Only resolve it against disk after checking its prefix.
 type workspaceFS struct {
-	root     *os.Root
+	root     *os.Root // nil for a wholly in-memory workspace snapshot
+	rootPath string
 	overlays map[string]string
-	dirs     map[string]struct{} // directories implied by overlay paths
+	blocked  map[string]bool
+	dirs     map[string]struct{} // directories implied by captured source paths
 	sources  map[string]*source  // only paths opened in this analysis
 }
 
@@ -101,7 +154,7 @@ func openWorkspace(root, entry string, overlays map[string]string) (*workspaceFS
 		return nil, "", fmt.Errorf("entry %q must be an absolute .mcl path inside workspace %q", entry, root)
 	}
 
-	workspace := &workspaceFS{sources: make(map[string]*source)}
+	workspace := &workspaceFS{rootPath: root, sources: make(map[string]*source)}
 	if len(overlays) > 0 {
 		workspace.overlays = make(map[string]string, len(overlays))
 		workspace.dirs = make(map[string]struct{})
@@ -115,12 +168,7 @@ func openWorkspace(root, entry string, overlays map[string]string) (*workspaceFS
 			return nil, "", fmt.Errorf("duplicate overlay path %q", path)
 		}
 		workspace.overlays[path] = text
-		for dir := filepath.Dir(path); dir != root; dir = filepath.Dir(dir) {
-			if _, ok := workspace.dirs[dir]; ok {
-				break
-			}
-			workspace.dirs[dir] = struct{}{}
-		}
+		addWorkspaceDirs(workspace.dirs, root, path)
 	}
 
 	r, err := os.OpenRoot(root)
@@ -129,6 +177,15 @@ func openWorkspace(root, entry string, overlays map[string]string) (*workspaceFS
 	}
 	workspace.root = r
 	return workspace, entry, nil
+}
+
+func addWorkspaceDirs(dirs map[string]struct{}, root, path string) {
+	for dir := filepath.Dir(path); dir != root; dir = filepath.Dir(dir) {
+		if _, exists := dirs[dir]; exists || dir == filepath.Dir(dir) {
+			break
+		}
+		dirs[dir] = struct{}{}
+	}
 }
 
 func workspaceRelative(root, path string) (string, bool) {
@@ -144,7 +201,7 @@ func (w *workspaceFS) resolve(name string) (path, rel string, err error) {
 		return "", "", &fs.PathError{Op: "resolve", Path: name, Err: fs.ErrInvalid}
 	}
 	path = filepath.Join(string(filepath.Separator), name)
-	rel, ok := workspaceRelative(w.root.Name(), path)
+	rel, ok := workspaceRelative(w.rootPath, path)
 	if !ok {
 		return "", "", &fs.PathError{Op: "resolve", Path: path, Err: fs.ErrPermission}
 	}
@@ -179,8 +236,14 @@ func (w *workspaceFS) Stat(name string) (fs.FileInfo, error) {
 	if file, ok := w.sources[path]; ok {
 		return workspaceInfo{name: filepath.Base(path), size: int64(len(file.text)), mode: 0444}, nil
 	}
+	if w.blocked[path] {
+		return workspaceInfo{name: filepath.Base(path), mode: 0444}, nil
+	}
 	if text, ok := w.overlays[path]; ok {
 		return workspaceInfo{name: filepath.Base(path), size: int64(len(text)), mode: 0444}, nil
+	}
+	if rel == "." && w.root == nil {
+		return workspaceInfo{name: filepath.Base(path), mode: fs.ModeDir | 0555}, nil
 	}
 	if _, ok := w.dirs[path]; ok {
 		return workspaceInfo{name: filepath.Base(path), mode: fs.ModeDir | 0555}, nil
@@ -198,6 +261,9 @@ func (w *workspaceFS) Stat(name string) (fs.FileInfo, error) {
 }
 
 func (w *workspaceFS) lstat(rel string) (fs.FileInfo, error) {
+	if w.root == nil {
+		return nil, &fs.PathError{Op: "stat", Path: rel, Err: fs.ErrNotExist}
+	}
 	// Do not accept a saved alias as another path to an overlaid file.
 	// os.Root still enforces containment if any component changes after stat.
 	for dir := filepath.Dir(rel); dir != "."; dir = filepath.Dir(dir) {
@@ -222,6 +288,9 @@ func (w *workspaceFS) read(name string) (path, text string, err error) {
 	}
 	if file, ok := w.sources[path]; ok {
 		return path, file.text, nil
+	}
+	if w.blocked[path] {
+		return "", "", &fs.PathError{Op: "read", Path: path, Err: fs.ErrPermission}
 	}
 	text, ok := w.overlays[path]
 	if !ok {
