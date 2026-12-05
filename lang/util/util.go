@@ -118,6 +118,11 @@ func FnMatch(typ *types.Type, fns []*types.FuncValue) (int, error) {
 	return 0, fmt.Errorf("unable to find a compatible function for type: %+v", typ)
 }
 
+// A variable name is one or more dot-separated identifiers. Keep this pattern
+// in sync with IDENTIFIER in the lexer and var_name in the interpolation
+// parser. TestVariableNameRules checks that all three agree.
+var varNameRegexp = regexp.MustCompile(`^[a-z]([a-z0-9]|_[a-z0-9])*(\.[a-z]([a-z0-9]|_[a-z0-9])*)*$`)
+
 // ValidateVarName returns an error if the string pattern does not match the
 // format for a valid variable name. The leading dollar sign must not be passed
 // in.
@@ -126,19 +131,7 @@ func ValidateVarName(name string) error {
 		return fmt.Errorf("got empty var name")
 	}
 
-	// A variable name is one or more identifiers, separated by dots. Each
-	// one is lowercase alphanumeric chars, which start with a letter, and
-	// which can have underscores, but only one at a time, and only between
-	// other chars. This must be kept in sync with IDENTIFIER in the lexer,
-	// and var_name in the string interpolation parser. See the test named
-	// TestVariableNameRules which checks that they all agree.
-	pattern := `^[a-z]([a-z0-9]|_[a-z0-9])*(\.[a-z]([a-z0-9]|_[a-z0-9])*)*$`
-
-	matched, err := regexp.MatchString(pattern, name)
-	if err != nil {
-		return errwrap.Wrapf(err, "error matching regex")
-	}
-	if !matched {
+	if !varNameRegexp.MatchString(name) {
 		return fmt.Errorf("invalid var name: `%s`", name)
 	}
 
