@@ -34,6 +34,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,6 +53,7 @@ import (
 	"github.com/purpleidea/mgmt/lang/inputs"
 	"github.com/purpleidea/mgmt/lang/interfaces"
 	"github.com/purpleidea/mgmt/lang/interpolate"
+	"github.com/purpleidea/mgmt/lang/lsp"
 	"github.com/purpleidea/mgmt/lang/parser"
 	"github.com/purpleidea/mgmt/lang/types"
 	"github.com/purpleidea/mgmt/lang/unification"
@@ -98,6 +100,12 @@ func (obj *GAPI) Formatter() *format.Formatter {
 		LexParser:    parser.LexParseWithComments,
 		ASTFormatter: astfmt.Format,
 	}
+}
+
+// ServeLSP runs the mcl language server on the given streams. The CLI calls
+// this through the lang frontend registry to avoid importing the parser.
+func (obj *GAPI) ServeLSP(ctx context.Context, in io.Reader, out io.Writer) error {
+	return lsp.Serve(ctx, in, out)
 }
 
 // Cli takes an *Info struct, and returns our deploy if activated, and if there

@@ -117,6 +117,18 @@ func LexParseWithComments(input io.Reader) (interfaces.Stmt, []*interfaces.Comme
 	// parseResult is a seemingly unused field in the Lexer struct for us...
 	lexer := NewLexerWithInit(input, func(y *Lexer) { y.parseResult = lp })
 	yyParse(lexer) // writes the result to lp.ast
+	if len(lexer.stack) != 0 {
+		// Nex pops the outer frame when Lex consumes EOF. If yyParse
+		// stopped earlier, the scanner still needs a receiver for EOF
+		// even after Stop. Drain after selecting the return values so
+		// lexing discarded tokens cannot change the reported error.
+		defer func() {
+			lexer.Stop()
+			var ignored yySymType
+			for lexer.Lex(&ignored) != 0 {
+			}
+		}()
+	}
 	var err error
 	if e := lp.parseErr; e != nil {
 		err = e

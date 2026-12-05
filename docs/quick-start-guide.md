@@ -121,6 +121,11 @@ did! You can press `^C` to exit `mgmt`.
 * Have fun hacking on our future technology and get involved to shape the
 project!
 
+## Editor integration
+
+See the [language guide](language-guide.md#editor-integration) for configuring
+an editor to use the built-in language server.
+
 ## Examples
 
 Please look in the [examples/lang/](../examples/lang/) folder for some more

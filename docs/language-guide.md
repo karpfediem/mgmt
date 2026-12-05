@@ -7,6 +7,17 @@ between zero or more graphs that are passed to the engine for desired state
 application. In almost all scenarios, you're going to want to use the language
 frontend. This guide describes some of the internals of the language.
 
+## Editor integration
+
+Configure your editor's Language Server Protocol (LSP) client to start
+`mgmt lsp` for `.mcl` files. Set the executable to `mgmt` (or its full path)
+and pass `lsp` as the only argument. The server communicates over standard
+input and output; no separate server executable is needed.
+
+Run `mgmt lsp --help` to check whether your installed `mgmt` supports the
+command. The server reports syntax diagnostics for open documents without
+running their code or applying any configuration.
+
 ## Theory
 
 The mgmt language is a declarative (immutable) functional, reactive programming

@@ -38,6 +38,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/purpleidea/mgmt/lang/ast"
 	"github.com/purpleidea/mgmt/lang/funcs/operators"
@@ -2526,6 +2527,21 @@ func TestLexParse1(t *testing.T) {
 		t.Logf("message: %s", e.Str)
 		t.Logf("output: %+v", err)
 	}
+}
+
+func TestLexParseInvalidInputDoesNotLeak(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The first parse aborts before EOF; the second consumes EOF
+		// while looking for an expression. Both scanners must exit.
+		for range 32 {
+			for _, code := range []string{"$x = )\n$y =", "$x ="} {
+				_, err := LexParse(strings.NewReader(code))
+				if e, ok := err.(*LexParseErr); !ok || e.Err != ErrParseError {
+					t.Fatalf("%q: expected a parse error, got %v", code, err)
+				}
+			}
+		}
+	})
 }
 
 // TestLexParseInvalidIdentifier checks that a name which looks like it's meant

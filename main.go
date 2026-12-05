@@ -32,7 +32,6 @@ package main
 import (
 	"context"
 	_ "embed"
-	"fmt"
 	"log"
 	"os"
 
@@ -95,7 +94,7 @@ func main() {
 	// TODO: Should we pass a logger into this?
 	ctx, cancel := context.WithCancel(context.Background())
 	if err := pprof.Run(ctx); err != nil {
-		fmt.Println(err) // TODO: let pprof log errors
+		log.Print(err)
 		os.Exit(util.ExitCode(err))
 		//return // redundant
 	}

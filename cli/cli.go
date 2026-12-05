@@ -128,6 +128,8 @@ type Args struct {
 
 	CheckCmd *CheckArgs `arg:"subcommand:check" help:"check code on this machine"`
 
+	LSPCmd *LSPArgs `arg:"subcommand:lsp" help:"serve the mcl language server over standard input and output"`
+
 	RunCmd *RunArgs `arg:"subcommand:run" help:"run code on this machine"`
 
 	DeployCmd *DeployArgs `arg:"subcommand:deploy" help:"deploy code into a cluster"`
@@ -181,6 +183,10 @@ func (obj *Args) Run(ctx context.Context, data *cliUtil.Data) (bool, error) {
 	}
 
 	if cmd := obj.CheckCmd; cmd != nil {
+		return cmd.Run(ctx, data)
+	}
+
+	if cmd := obj.LSPCmd; cmd != nil {
 		return cmd.Run(ctx, data)
 	}
 
