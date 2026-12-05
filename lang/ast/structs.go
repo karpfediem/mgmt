@@ -276,18 +276,14 @@ func (obj *StmtBind) Copy() (interfaces.Stmt, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
 // We only really care about the consumers here, because the "produces" aspect
 // of this resource is handled by the StmtProg Ordering function. This is
 // because the "prog" allows out-of-order statements, therefore it solves this
 // by running an early (second) loop through the program and peering into this
 // Stmt and extracting the produced name.
-func (obj *StmtBind) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtBind) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// additional constraint...
@@ -296,16 +292,15 @@ func (obj *StmtBind) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 
 	cons := make(map[interfaces.Node]string)
 
-	g, c, err := obj.Value.Ordering(produces)
+	c, err := obj.Value.Ordering(graph, produces)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	graph.AddGraph(g) // add in the child graph
 
 	for k, v := range c { // c is consumes
 		x, exists := cons[k]
 		if exists && v != x {
-			return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+			return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 		}
 		cons[k] = v // add to map
 
@@ -317,7 +312,7 @@ func (obj *StmtBind) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 		graph.AddEdge(n, k, edge)
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -554,13 +549,9 @@ func (obj *StmtRes) Copy() (interfaces.Stmt, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *StmtRes) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtRes) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// Additional constraints: We know the name has to be satisfied before
@@ -570,16 +561,15 @@ func (obj *StmtRes) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 
 	cons := make(map[interfaces.Node]string)
 
-	g, c, err := obj.Name.Ordering(produces)
+	c, err := obj.Name.Ordering(graph, produces)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	graph.AddGraph(g) // add in the child graph
 
 	for k, v := range c { // c is consumes
 		x, exists := cons[k]
 		if exists && v != x {
-			return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+			return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 		}
 		cons[k] = v // add to map
 
@@ -592,11 +582,10 @@ func (obj *StmtRes) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 	}
 
 	for _, node := range obj.Contents {
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		// additional constraint...
 		edge := &pgraph.SimpleEdge{Name: "stmtrescontents1"}
@@ -605,7 +594,7 @@ func (obj *StmtRes) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -618,7 +607,7 @@ func (obj *StmtRes) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -1691,7 +1680,8 @@ type StmtResContents interface {
 	Init(*interfaces.Data) error
 	Interpolate() (StmtResContents, error) // different!
 	Copy() (StmtResContents, error)
-	Ordering(map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error)
+	// Ordering follows the same contract as interfaces.Stmt.Ordering.
+	Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error)
 	SetScope(*interfaces.Scope) error
 	TypeCheck(kind string) ([]*interfaces.UnificationInvariant, error)
 	Graph(env *interfaces.Env) (*pgraph.Graph, error)
@@ -1804,13 +1794,9 @@ func (obj *StmtResField) Copy() (StmtResContents, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *StmtResField) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtResField) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// additional constraint...
@@ -1828,16 +1814,15 @@ func (obj *StmtResField) Ordering(produces map[string]interfaces.Node) (*pgraph.
 	}
 
 	for _, node := range nodes {
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -1850,7 +1835,7 @@ func (obj *StmtResField) Ordering(produces map[string]interfaces.Node) (*pgraph.
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -2083,13 +2068,9 @@ func (obj *StmtResEdge) Copy() (StmtResContents, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *StmtResEdge) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtResEdge) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// additional constraint...
@@ -2108,16 +2089,15 @@ func (obj *StmtResEdge) Ordering(produces map[string]interfaces.Node) (*pgraph.G
 	}
 
 	for _, node := range nodes {
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -2130,7 +2110,7 @@ func (obj *StmtResEdge) Ordering(produces map[string]interfaces.Node) (*pgraph.G
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -2351,13 +2331,9 @@ func (obj *StmtResMeta) Copy() (StmtResContents, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *StmtResMeta) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtResMeta) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// additional constraint...
@@ -2375,16 +2351,15 @@ func (obj *StmtResMeta) Ordering(produces map[string]interfaces.Node) (*pgraph.G
 	}
 
 	for _, node := range nodes {
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -2397,7 +2372,7 @@ func (obj *StmtResMeta) Ordering(produces map[string]interfaces.Node) (*pgraph.G
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -2651,13 +2626,9 @@ func (obj *StmtResCollect) Copy() (StmtResContents, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *StmtResCollect) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtResCollect) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// additional constraint...
@@ -2668,16 +2639,15 @@ func (obj *StmtResCollect) Ordering(produces map[string]interfaces.Node) (*pgrap
 	nodes := []interfaces.Expr{obj.Value}
 
 	for _, node := range nodes {
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -2690,7 +2660,7 @@ func (obj *StmtResCollect) Ordering(produces map[string]interfaces.Node) (*pgrap
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -2864,24 +2834,19 @@ func (obj *StmtEdge) Copy() (interfaces.Stmt, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *StmtEdge) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtEdge) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	cons := make(map[interfaces.Node]string)
 
 	for _, edgeHalf := range obj.EdgeHalfList {
 		node := edgeHalf.Name
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		// additional constraint...
 		edge := &pgraph.SimpleEdge{Name: "stmtedgehalf"}
@@ -2890,7 +2855,7 @@ func (obj *StmtEdge) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -2903,7 +2868,7 @@ func (obj *StmtEdge) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -3441,13 +3406,9 @@ func (obj *StmtIf) Copy() (interfaces.Stmt, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *StmtIf) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtIf) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// Additional constraints: We know the condition has to be satisfied
@@ -3458,16 +3419,15 @@ func (obj *StmtIf) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph,
 
 	cons := make(map[interfaces.Node]string)
 
-	g, c, err := obj.Condition.Ordering(produces)
+	c, err := obj.Condition.Ordering(graph, produces)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	graph.AddGraph(g) // add in the child graph
 
 	for k, v := range c { // c is consumes
 		x, exists := cons[k]
 		if exists && v != x {
-			return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+			return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 		}
 		cons[k] = v // add to map
 
@@ -3500,16 +3460,15 @@ func (obj *StmtIf) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph,
 	}
 
 	for _, node := range nodes { // "dry"
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -3522,7 +3481,7 @@ func (obj *StmtIf) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph,
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -3815,13 +3774,9 @@ func (obj *StmtFor) Copy() (interfaces.Stmt, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *StmtFor) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtFor) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// Additional constraints: We know the condition has to be satisfied
@@ -3832,16 +3787,15 @@ func (obj *StmtFor) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 
 	cons := make(map[interfaces.Node]string)
 
-	g, c, err := obj.Expr.Ordering(produces)
+	c, err := obj.Expr.Ordering(graph, produces)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	graph.AddGraph(g) // add in the child graph
 
 	for k, v := range c { // c is consumes
 		x, exists := cons[k]
 		if exists && v != x {
-			return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+			return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 		}
 		cons[k] = v // add to map
 
@@ -3854,7 +3808,7 @@ func (obj *StmtFor) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 	}
 
 	if obj.Body == nil { // return early
-		return graph, cons, nil
+		return cons, nil
 	}
 
 	// additional constraints...
@@ -3866,16 +3820,15 @@ func (obj *StmtFor) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 	nodes := []interfaces.Stmt{obj.Body} // XXX: are there more to add?
 
 	for _, node := range nodes { // "dry"
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -3888,7 +3841,7 @@ func (obj *StmtFor) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -4335,13 +4288,9 @@ func (obj *StmtForKV) Copy() (interfaces.Stmt, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *StmtForKV) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtForKV) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// Additional constraints: We know the condition has to be satisfied
@@ -4352,16 +4301,15 @@ func (obj *StmtForKV) Ordering(produces map[string]interfaces.Node) (*pgraph.Gra
 
 	cons := make(map[interfaces.Node]string)
 
-	g, c, err := obj.Expr.Ordering(produces)
+	c, err := obj.Expr.Ordering(graph, produces)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	graph.AddGraph(g) // add in the child graph
 
 	for k, v := range c { // c is consumes
 		x, exists := cons[k]
 		if exists && v != x {
-			return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+			return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 		}
 		cons[k] = v // add to map
 
@@ -4374,7 +4322,7 @@ func (obj *StmtForKV) Ordering(produces map[string]interfaces.Node) (*pgraph.Gra
 	}
 
 	if obj.Body == nil { // return early
-		return graph, cons, nil
+		return cons, nil
 	}
 
 	// additional constraints...
@@ -4386,16 +4334,15 @@ func (obj *StmtForKV) Ordering(produces map[string]interfaces.Node) (*pgraph.Gra
 	nodes := []interfaces.Stmt{obj.Body} // XXX: are there more to add?
 
 	for _, node := range nodes { // "dry"
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -4408,7 +4355,7 @@ func (obj *StmtForKV) Ordering(produces map[string]interfaces.Node) (*pgraph.Gra
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -4860,7 +4807,7 @@ func (obj *StmtProg) Copy() (interfaces.Stmt, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
 // The interesting part of the Ordering determination happens right here in
 // StmtProg. This first looks at all the children to see what this produces, and
@@ -4868,23 +4815,19 @@ func (obj *StmtProg) Copy() (interfaces.Stmt, error) {
 // this information from the first pass. We link production and consumption via
 // a unique string name which is used to determine flow. Of particular note, all
 // of this happens *before* SetScope, so we cannot follow references in the
-// scope. The input to this method is a mapping of the the produced unique names
-// in the parent "scope", to their associated node pointers. This returns a map
+// scope. The produces map contains the unique names produced in the parent
+// scope and their associated node pointers. This returns a map
 // of what is consumed in the child AST. The map is reversed, because two
 // different nodes could consume the same variable key.
 // TODO: deal with StmtImport's by returning them as first if necessary?
-func (obj *StmtProg) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtProg) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	prod := make(map[string]interfaces.Node)
 	for _, x := range obj.Body {
 		if stmt, ok := x.(*StmtImport); ok {
 			if stmt.Name == "" {
-				return nil, nil, fmt.Errorf("missing class name")
+				return nil, fmt.Errorf("missing class name")
 			}
 			uid := scopedOrderingPrefix + stmt.Name // ordering id
 
@@ -4903,53 +4846,53 @@ func (obj *StmtProg) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 			n, exists := prod[uid]
 			if exists {
 				err := fmt.Errorf("duplicate assignment to `%s`, have: %s", uid, n)
-				return nil, nil, interfaces.HighlightHelper(stmt, obj.data.Logf, err)
+				return nil, interfaces.HighlightHelper(stmt, obj.data.Logf, err)
 			}
 			prod[uid] = stmt // store
 		}
 
 		if stmt, ok := x.(*StmtBind); ok {
 			if stmt.Ident == "" {
-				return nil, nil, fmt.Errorf("missing bind name")
+				return nil, fmt.Errorf("missing bind name")
 			}
 			uid := varOrderingPrefix + stmt.Ident // ordering id
 			n, exists := prod[uid]
 			if exists {
 				err := fmt.Errorf("duplicate assignment to `%s`, have: %s", uid, n)
-				return nil, nil, interfaces.HighlightHelper(stmt, obj.data.Logf, err)
+				return nil, interfaces.HighlightHelper(stmt, obj.data.Logf, err)
 			}
 			prod[uid] = stmt // store
 		}
 
 		if stmt, ok := x.(*StmtFunc); ok {
 			if stmt.Name == "" {
-				return nil, nil, fmt.Errorf("missing func name")
+				return nil, fmt.Errorf("missing func name")
 			}
 			uid := funcOrderingPrefix + stmt.Name // ordering id
 			n, exists := prod[uid]
 			if exists {
 				err := fmt.Errorf("duplicate assignment to `%s`, have: %s", uid, n)
-				return nil, nil, interfaces.HighlightHelper(stmt, obj.data.Logf, err)
+				return nil, interfaces.HighlightHelper(stmt, obj.data.Logf, err)
 			}
 			prod[uid] = stmt // store
 		}
 
 		if stmt, ok := x.(*StmtClass); ok {
 			if stmt.Name == "" {
-				return nil, nil, fmt.Errorf("missing class name")
+				return nil, fmt.Errorf("missing class name")
 			}
 			uid := classOrderingPrefix + stmt.Name // ordering id
 			n, exists := prod[uid]
 			if exists {
 				err := fmt.Errorf("duplicate assignment to `%s`, have: %s", uid, n)
-				return nil, nil, interfaces.HighlightHelper(stmt, obj.data.Logf, err)
+				return nil, interfaces.HighlightHelper(stmt, obj.data.Logf, err)
 			}
 			prod[uid] = stmt // store
 		}
 
 		if stmt, ok := x.(*StmtInclude); ok {
 			if stmt.Name == "" {
-				return nil, nil, fmt.Errorf("missing include name")
+				return nil, fmt.Errorf("missing include name")
 			}
 			if stmt.Alias == "" { // not consumed
 				continue
@@ -4958,7 +4901,7 @@ func (obj *StmtProg) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 			n, exists := prod[uid]
 			if exists {
 				err := fmt.Errorf("duplicate assignment to `%s`, have: %s", uid, n)
-				return nil, nil, interfaces.HighlightHelper(stmt, obj.data.Logf, err)
+				return nil, interfaces.HighlightHelper(stmt, obj.data.Logf, err)
 			}
 			prod[uid] = stmt // store
 		}
@@ -4967,39 +4910,39 @@ func (obj *StmtProg) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 		// XXX: If I add it, it turns this into a dag.
 		//if stmt, ok := x.(*StmtFor); ok {
 		//	if stmt.Index == "" {
-		//		return nil, nil, fmt.Errorf("missing index name")
+		//		return nil, fmt.Errorf("missing index name")
 		//	}
 		//	uid1 := varOrderingPrefix + stmt.Index // ordering id
 		//	if n, exists := prod[uid1]; exists {
-		//		return nil, nil, fmt.Errorf("duplicate assignment to `%s`, have: %s", uid1, n)
+		//		return nil, fmt.Errorf("duplicate assignment to `%s`, have: %s", uid1, n)
 		//	}
 		//	prod[uid1] = stmt // store
 		//
 		//	if stmt.Value == "" {
-		//		return nil, nil, fmt.Errorf("missing value name")
+		//		return nil, fmt.Errorf("missing value name")
 		//	}
 		//	uid2 := varOrderingPrefix + stmt.Value // ordering id
 		//	if n, exists := prod[uid2]; exists {
-		//		return nil, nil, fmt.Errorf("duplicate assignment to `%s`, have: %s", uid2, n)
+		//		return nil, fmt.Errorf("duplicate assignment to `%s`, have: %s", uid2, n)
 		//	}
 		//	prod[uid2] = stmt // store
 		//}
 		//if stmt, ok := x.(*StmtForKV); ok {
 		//	if stmt.Key == "" {
-		//		return nil, nil, fmt.Errorf("missing index name")
+		//		return nil, fmt.Errorf("missing index name")
 		//	}
 		//	uid1 := varOrderingPrefix + stmt.Key // ordering id
 		//	if n, exists := prod[uid1]; exists {
-		//		return nil, nil, fmt.Errorf("duplicate assignment to `%s`, have: %s", uid1, n)
+		//		return nil, fmt.Errorf("duplicate assignment to `%s`, have: %s", uid1, n)
 		//	}
 		//	prod[uid1] = stmt // store
 		//
 		//	if stmt.Val == "" {
-		//		return nil, nil, fmt.Errorf("missing val name")
+		//		return nil, fmt.Errorf("missing val name")
 		//	}
 		//	uid2 := varOrderingPrefix + stmt.Val // ordering id
 		//	if n, exists := prod[uid2]; exists {
-		//		return nil, nil, fmt.Errorf("duplicate assignment to `%s`, have: %s", uid2, n)
+		//		return nil, fmt.Errorf("duplicate assignment to `%s`, have: %s", uid2, n)
 		//	}
 		//	prod[uid2] = stmt // store
 		//}
@@ -5015,11 +4958,10 @@ func (obj *StmtProg) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 	cons := make(map[interfaces.Node]string) // swapped!
 
 	for _, node := range obj.Body {
-		g, c, err := node.Ordering(newProduces)
+		c, err := node.Ordering(graph, newProduces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		// additional constraint...
 		edge := &pgraph.SimpleEdge{Name: "stmtprognode"}
@@ -5028,7 +4970,7 @@ func (obj *StmtProg) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -5067,7 +5009,7 @@ func (obj *StmtProg) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 		newCons[k] = v // "remaining" values from cons
 	}
 
-	return graph, newCons, nil
+	return newCons, nil
 }
 
 // nextVertex is a helper function that builds a vertex for recursion detection.
@@ -5708,7 +5650,11 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 
 	// TODO: this could be called once at the top-level, and then cached...
 	// TODO: it currently gets called inside child programs, which is slow!
-	orderingGraph, _, err := obj.Ordering(nil) // XXX: pass in globals from scope?
+	orderingGraph, err := pgraph.NewGraph("ordering")
+	if err != nil {
+		return errwrap.Wrapf(err, "could not generate ordering")
+	}
+	_, err = obj.Ordering(orderingGraph, nil) // XXX: pass in globals from scope?
 	// TODO: look at consumed variables, and prevent startup of unused ones?
 	if err != nil {
 		return errwrap.Wrapf(err, "could not generate ordering")
@@ -6444,18 +6390,14 @@ func (obj *StmtFunc) Copy() (interfaces.Stmt, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
 // We only really care about the consumers here, because the "produces" aspect
 // of this resource is handled by the StmtProg Ordering function. This is
 // because the "prog" allows out-of-order statements, therefore it solves this
 // by running an early (second) loop through the program and peering into this
 // Stmt and extracting the produced name.
-func (obj *StmtFunc) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtFunc) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// additional constraint...
@@ -6464,16 +6406,15 @@ func (obj *StmtFunc) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 
 	cons := make(map[interfaces.Node]string)
 
-	g, c, err := obj.Func.Ordering(produces)
+	c, err := obj.Func.Ordering(graph, produces)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	graph.AddGraph(g) // add in the child graph
 
 	for k, v := range c { // c is consumes
 		x, exists := cons[k]
 		if exists && v != x {
-			return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+			return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 		}
 		cons[k] = v // add to map
 
@@ -6495,9 +6436,9 @@ func (obj *StmtFunc) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 	//	newCons[k] = v // "remaining" values from cons
 	//}
 	//
-	//return graph, newCons, nil
+	//return newCons, nil
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope sets the scope of the child expression bound to it. It seems this is
@@ -6679,7 +6620,7 @@ func (obj *StmtClass) Copy() (interfaces.Stmt, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
 // We only really care about the consumers here, because the "produces" aspect
 // of this resource is handled by the StmtProg Ordering function. This is
@@ -6688,11 +6629,7 @@ func (obj *StmtClass) Copy() (interfaces.Stmt, error) {
 // Stmt and extracting the produced name.
 // TODO: Is Ordering in StmtInclude done properly and in sync with this?
 // XXX: do we need to add ordering around named args, eg: obj.Args Name strings?
-func (obj *StmtClass) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtClass) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	prod := make(map[string]interfaces.Node)
@@ -6717,13 +6654,10 @@ func (obj *StmtClass) Ordering(produces map[string]interfaces.Node) (*pgraph.Gra
 	edge := &pgraph.SimpleEdge{Name: "stmtclassbody"}
 	graph.AddEdge(obj.Body, obj, edge) // prod -> cons
 
-	cons := make(map[interfaces.Node]string)
-
-	g, cons, err := obj.Body.Ordering(newProduces)
+	cons, err := obj.Body.Ordering(graph, newProduces)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	graph.AddGraph(g) // add in the child graph
 
 	// The consumes which have already been matched to one of our produces
 	// must not be also matched to a produce from our caller. Is that clear?
@@ -6735,7 +6669,7 @@ func (obj *StmtClass) Ordering(produces map[string]interfaces.Node) (*pgraph.Gra
 		newCons[k] = v // "remaining" values from cons
 	}
 
-	return graph, newCons, nil
+	return newCons, nil
 }
 
 // SetScope sets the scope of the child expression bound to it. It seems this is
@@ -6943,18 +6877,14 @@ func (obj *StmtInclude) Copy() (interfaces.Stmt, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
 // TODO: Is Ordering in StmtClass done properly and in sync with this?
-func (obj *StmtInclude) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtInclude) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	if obj.Name == "" {
-		return nil, nil, fmt.Errorf("missing class name")
+		return nil, fmt.Errorf("missing class name")
 	}
 
 	uid := classOrderingPrefix + obj.Name // ordering id
@@ -6985,11 +6915,10 @@ func (obj *StmtInclude) Ordering(produces map[string]interfaces.Node) (*pgraph.G
 	cons[obj] = uid
 
 	for _, node := range obj.Args {
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		// additional constraint...
 		edge := &pgraph.SimpleEdge{Name: "stmtincludeargs1"}
@@ -6998,7 +6927,7 @@ func (obj *StmtInclude) Ordering(produces map[string]interfaces.Node) (*pgraph.G
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -7011,7 +6940,7 @@ func (obj *StmtInclude) Ordering(produces map[string]interfaces.Node) (*pgraph.G
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for use in this statement. Since this is the first
@@ -7346,14 +7275,10 @@ func (obj *StmtImport) Copy() (interfaces.Stmt, error) {
 	return obj, nil // always static
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
 // Nothing special happens in this method, the import magic happens in StmtProg.
-func (obj *StmtImport) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtImport) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// Since we always run the imports before anything else in the StmtProg,
@@ -7363,7 +7288,7 @@ func (obj *StmtImport) Ordering(produces map[string]interfaces.Node) (*pgraph.Gr
 	// the other statements.
 
 	cons := make(map[interfaces.Node]string)
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -7450,17 +7375,13 @@ func (obj *StmtComment) Copy() (interfaces.Stmt, error) {
 	return obj, nil // always static
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *StmtComment) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *StmtComment) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	cons := make(map[interfaces.Node]string)
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope does nothing for this struct, because it has no child nodes, and it
@@ -7536,17 +7457,13 @@ func (obj *ExprBool) Copy() (interfaces.Expr, error) {
 	return obj, nil // always static
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprBool) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprBool) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	cons := make(map[interfaces.Node]string)
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope does nothing for this struct, because it has no child nodes, and it
@@ -7712,22 +7629,18 @@ func (obj *ExprStr) Copy() (interfaces.Expr, error) {
 	return obj, nil // always static
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
 // This Ordering method runs *after* the Interpolate method, so if this
 // originally would have expanded into a bigger AST, but the time Ordering runs,
 // this is only used on a raw string expression. As a result, it doesn't need to
 // build a map of consumed nodes, because none are consumed. The returned graph
 // is empty!
-func (obj *ExprStr) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprStr) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	cons := make(map[interfaces.Node]string)
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope does nothing for this struct, because it has no child nodes, and it
@@ -7872,17 +7785,13 @@ func (obj *ExprInt) Copy() (interfaces.Expr, error) {
 	return obj, nil // always static
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprInt) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprInt) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	cons := make(map[interfaces.Node]string)
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope does nothing for this struct, because it has no child nodes, and it
@@ -8030,17 +7939,13 @@ func (obj *ExprFloat) Copy() (interfaces.Expr, error) {
 	return obj, nil // always static
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprFloat) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprFloat) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	cons := make(map[interfaces.Node]string)
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope does nothing for this struct, because it has no child nodes, and it
@@ -8236,23 +8141,18 @@ func (obj *ExprList) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprList) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprList) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	cons := make(map[interfaces.Node]string)
 
 	for _, node := range obj.Elements {
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		// additional constraint...
 		edge := &pgraph.SimpleEdge{Name: "exprlistelement"}
@@ -8261,7 +8161,7 @@ func (obj *ExprList) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -8274,7 +8174,7 @@ func (obj *ExprList) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -8697,23 +8597,18 @@ func (obj *ExprMap) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprMap) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprMap) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	cons := make(map[interfaces.Node]string)
 
 	for _, node := range obj.KVs {
-		g1, c1, err := node.Key.Ordering(produces)
+		c1, err := node.Key.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g1) // add in the child graph
 
 		// additional constraint...
 		edge1 := &pgraph.SimpleEdge{Name: "exprmapkey"}
@@ -8722,7 +8617,7 @@ func (obj *ExprMap) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 		for k, v := range c1 { // c1 is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -8734,11 +8629,10 @@ func (obj *ExprMap) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 			graph.AddEdge(n, k, edge)
 		}
 
-		g2, c2, err := node.Val.Ordering(produces)
+		c2, err := node.Val.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g2) // add in the child graph
 
 		// additional constraint...
 		edge2 := &pgraph.SimpleEdge{Name: "exprmapval"}
@@ -8747,7 +8641,7 @@ func (obj *ExprMap) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 		for k, v := range c2 { // c2 is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -8760,7 +8654,7 @@ func (obj *ExprMap) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -9227,23 +9121,18 @@ func (obj *ExprStruct) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprStruct) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprStruct) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	cons := make(map[interfaces.Node]string)
 
 	for _, node := range obj.Fields {
-		g, c, err := node.Value.Ordering(produces)
+		c, err := node.Value.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		// additional constraint...
 		edge := &pgraph.SimpleEdge{Name: "exprstructfield"}
@@ -9252,7 +9141,7 @@ func (obj *ExprStruct) Ordering(produces map[string]interfaces.Node) (*pgraph.Gr
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -9265,7 +9154,7 @@ func (obj *ExprStruct) Ordering(produces map[string]interfaces.Node) (*pgraph.Gr
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -9836,13 +9725,9 @@ func (obj *ExprFunc) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprFunc) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprFunc) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	prod := make(map[string]interfaces.Node)
@@ -9866,11 +9751,10 @@ func (obj *ExprFunc) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 	cons := make(map[interfaces.Node]string)
 
 	if obj.Body != nil {
-		g, c, err := obj.Body.Ordering(newProduces)
+		c, err := obj.Body.Ordering(graph, newProduces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		// additional constraint...
 		edge := &pgraph.SimpleEdge{Name: "exprfuncbody"}
@@ -9889,7 +9773,7 @@ func (obj *ExprFunc) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 		newCons[k] = v // "remaining" values from cons
 	}
 
-	return graph, newCons, nil
+	return newCons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -10703,17 +10587,13 @@ func (obj *ExprCall) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprCall) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprCall) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	if obj.Name == "" && obj.Anon == nil {
-		return nil, nil, fmt.Errorf("missing call name")
+		return nil, fmt.Errorf("missing call name")
 	}
 	uid := funcOrderingPrefix + obj.Name // ordering id
 	if obj.Var {                         // lambda
@@ -10746,11 +10626,10 @@ func (obj *ExprCall) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 	cons[obj] = uid
 
 	for _, node := range obj.Args {
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		// additional constraint...
 		edge := &pgraph.SimpleEdge{Name: "exprcallargs1"}
@@ -10759,7 +10638,7 @@ func (obj *ExprCall) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -10773,11 +10652,10 @@ func (obj *ExprCall) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 	}
 
 	if obj.Anon != nil {
-		g, c, err := obj.Anon.Ordering(produces)
+		c, err := obj.Anon.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		// additional constraints...
 		edge := &pgraph.SimpleEdge{Name: "exprcallanon1"}
@@ -10786,7 +10664,7 @@ func (obj *ExprCall) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -10799,7 +10677,7 @@ func (obj *ExprCall) Ordering(produces map[string]interfaces.Node) (*pgraph.Grap
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -11643,17 +11521,13 @@ func (obj *ExprVar) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprVar) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprVar) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	if obj.Name == "" {
-		return nil, nil, fmt.Errorf("missing var name")
+		return nil, fmt.Errorf("missing var name")
 	}
 	uid := varOrderingPrefix + obj.Name // ordering id
 
@@ -11682,7 +11556,7 @@ func (obj *ExprVar) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph
 	cons := make(map[interfaces.Node]string)
 	cons[obj] = uid
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for use in this resource.
@@ -11943,17 +11817,13 @@ func (obj *ExprParam) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprParam) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprParam) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	if obj.Name == "" {
-		return nil, nil, fmt.Errorf("missing param name")
+		return nil, fmt.Errorf("missing param name")
 	}
 	uid := paramOrderingPrefix + obj.Name // ordering id
 
@@ -11966,7 +11836,7 @@ func (obj *ExprParam) Ordering(produces map[string]interfaces.Node) (*pgraph.Gra
 		graph.AddEdge(node, obj, edge) // prod -> cons
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for use in this resource.
@@ -12173,33 +12043,11 @@ func (obj *ExprIterated) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprIterated) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	return obj.Definition.Ordering(produces) // Also do this.
-	// XXX: Do we need to add our own graph too? Sam says yes, maybe.
-	//
-	//graph, err := pgraph.NewGraph("ordering")
-	//if err != nil {
-	//	return nil, nil, err
-	//}
-	//graph.AddVertex(obj)
-	//
-	//if obj.Name == "" {
-	//	return nil, nil, fmt.Errorf("missing param name")
-	//}
-	//uid := paramOrderingPrefix + obj.Name // ordering id
-	//
-	//cons := make(map[interfaces.Node]string)
-	//cons[obj] = uid
-	//
-	//node, exists := produces[uid]
-	//if exists {
-	//	edge := &pgraph.SimpleEdge{Name: "ExprIterated"}
-	//	graph.AddEdge(node, obj, edge) // prod -> cons
-	//}
-	//
-	//return graph, cons, nil
+func (obj *ExprIterated) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
+	// XXX: Do we also need to add the wrapper vertex?
+	return obj.Definition.Ordering(graph, produces)
 }
 
 // SetScope stores the scope for use in this resource.
@@ -12343,10 +12191,10 @@ func (obj *ExprPoly) Copy() (interfaces.Expr, error) {
 	return obj, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprPoly) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	return obj.Definition.Ordering(produces)
+func (obj *ExprPoly) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
+	return obj.Definition.Ordering(graph, produces)
 }
 
 // SetScope stores the scope for use in this resource.
@@ -12474,13 +12322,9 @@ func (obj *ExprTopLevel) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprTopLevel) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprTopLevel) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// Additional constraint: We know the Definition has to be satisfied before
@@ -12491,16 +12335,15 @@ func (obj *ExprTopLevel) Ordering(produces map[string]interfaces.Node) (*pgraph.
 
 	cons := make(map[interfaces.Node]string)
 
-	g, c, err := obj.Definition.Ordering(produces)
+	c, err := obj.Definition.Ordering(graph, produces)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	graph.AddGraph(g) // add in the child graph
 
 	for k, v := range c { // c is consumes
 		x, exists := cons[k]
 		if exists && v != x {
-			return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+			return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 		}
 		cons[k] = v // add to map
 
@@ -12512,7 +12355,7 @@ func (obj *ExprTopLevel) Ordering(produces map[string]interfaces.Node) (*pgraph.
 		graph.AddEdge(n, k, edge)
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for use in this resource.
@@ -12665,13 +12508,9 @@ func (obj *ExprSingleton) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprSingleton) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprSingleton) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// Additional constraint: We know the Definition has to be satisfied before
@@ -12682,16 +12521,15 @@ func (obj *ExprSingleton) Ordering(produces map[string]interfaces.Node) (*pgraph
 
 	cons := make(map[interfaces.Node]string)
 
-	g, c, err := obj.Definition.Ordering(produces)
+	c, err := obj.Definition.Ordering(graph, produces)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	graph.AddGraph(g) // add in the child graph
 
 	for k, v := range c { // c is consumes
 		x, exists := cons[k]
 		if exists && v != x {
-			return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+			return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 		}
 		cons[k] = v // add to map
 
@@ -12703,7 +12541,7 @@ func (obj *ExprSingleton) Ordering(produces map[string]interfaces.Node) (*pgraph
 		graph.AddEdge(n, k, edge)
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for use in this resource.
@@ -12935,13 +12773,9 @@ func (obj *ExprIf) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprIf) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprIf) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// Additional constraints: We know the condition has to be satisfied
@@ -12952,16 +12786,15 @@ func (obj *ExprIf) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph,
 
 	cons := make(map[interfaces.Node]string)
 
-	g, c, err := obj.Condition.Ordering(produces)
+	c, err := obj.Condition.Ordering(graph, produces)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	graph.AddGraph(g) // add in the child graph
 
 	for k, v := range c { // c is consumes
 		x, exists := cons[k]
 		if exists && v != x {
-			return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+			return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 		}
 		cons[k] = v // add to map
 
@@ -12977,11 +12810,10 @@ func (obj *ExprIf) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph,
 	nodes := []interfaces.Expr{obj.ThenBranch, obj.ElseBranch}
 
 	for _, node := range nodes { // "dry"
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		// additional constraints...
 		edge1 := &pgraph.SimpleEdge{Name: "exprifbranch1"}
@@ -12992,7 +12824,7 @@ func (obj *ExprIf) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph,
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -13005,7 +12837,7 @@ func (obj *ExprIf) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph,
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -13360,13 +13192,9 @@ func (obj *ExprExcept) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprExcept) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprExcept) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	cons := make(map[interfaces.Node]string)
@@ -13374,11 +13202,10 @@ func (obj *ExprExcept) Ordering(produces map[string]interfaces.Node) (*pgraph.Gr
 	nodes := []interfaces.Expr{obj.Expr, obj.Except}
 
 	for _, node := range nodes { // "dry"
-		g, c, err := node.Ordering(produces)
+		c, err := node.Ordering(graph, produces)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		graph.AddGraph(g) // add in the child graph
 
 		// additional constraints...
 		edge := &pgraph.SimpleEdge{Name: "exprexcept1"}
@@ -13387,7 +13214,7 @@ func (obj *ExprExcept) Ordering(produces map[string]interfaces.Node) (*pgraph.Gr
 		for k, v := range c { // c is consumes
 			x, exists := cons[k]
 			if exists && v != x {
-				return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+				return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 			}
 			cons[k] = v // add to map
 
@@ -13400,7 +13227,7 @@ func (obj *ExprExcept) Ordering(produces map[string]interfaces.Node) (*pgraph.Gr
 		}
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -13659,13 +13486,9 @@ func (obj *ExprParen) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprParen) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprParen) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// Additional constraint: We know the inner expression has to be
@@ -13676,16 +13499,15 @@ func (obj *ExprParen) Ordering(produces map[string]interfaces.Node) (*pgraph.Gra
 
 	cons := make(map[interfaces.Node]string)
 
-	g, c, err := obj.Inner.Ordering(produces)
+	c, err := obj.Inner.Ordering(graph, produces)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	graph.AddGraph(g) // add in the child graph
 
 	for k, v := range c { // c is consumes
 		x, exists := cons[k]
 		if exists && v != x {
-			return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+			return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 		}
 		cons[k] = v // add to map
 
@@ -13697,7 +13519,7 @@ func (obj *ExprParen) Ordering(produces map[string]interfaces.Node) (*pgraph.Gra
 		graph.AddEdge(n, k, edge)
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,
@@ -13840,13 +13662,9 @@ func (obj *ExprBlock) Copy() (interfaces.Expr, error) {
 	}, nil
 }
 
-// Ordering returns a graph of the scope ordering that represents the data flow.
+// Ordering adds scope-ordering dependencies to the graph.
 // This can be used in SetScope so that it knows the correct order to run it in.
-func (obj *ExprBlock) Ordering(produces map[string]interfaces.Node) (*pgraph.Graph, map[interfaces.Node]string, error) {
-	graph, err := pgraph.NewGraph("ordering")
-	if err != nil {
-		return nil, nil, err
-	}
+func (obj *ExprBlock) Ordering(graph *pgraph.Graph, produces map[string]interfaces.Node) (map[interfaces.Node]string, error) {
 	graph.AddVertex(obj)
 
 	// Additional constraint: We know the inner expression has to be
@@ -13857,16 +13675,15 @@ func (obj *ExprBlock) Ordering(produces map[string]interfaces.Node) (*pgraph.Gra
 
 	cons := make(map[interfaces.Node]string)
 
-	g, c, err := obj.Inner.Ordering(produces)
+	c, err := obj.Inner.Ordering(graph, produces)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	graph.AddGraph(g) // add in the child graph
 
 	for k, v := range c { // c is consumes
 		x, exists := cons[k]
 		if exists && v != x {
-			return nil, nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
+			return nil, fmt.Errorf("consumed value is different, got `%+v`, expected `%+v`", x, v)
 		}
 		cons[k] = v // add to map
 
@@ -13878,7 +13695,7 @@ func (obj *ExprBlock) Ordering(produces map[string]interfaces.Node) (*pgraph.Gra
 		graph.AddEdge(n, k, edge)
 	}
 
-	return graph, cons, nil
+	return cons, nil
 }
 
 // SetScope stores the scope for later use in this resource and its children,

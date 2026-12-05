@@ -40,6 +40,7 @@ import (
 	"github.com/purpleidea/mgmt/lang/funcs/wrapped"
 	"github.com/purpleidea/mgmt/lang/interfaces"
 	"github.com/purpleidea/mgmt/lang/types"
+	"github.com/purpleidea/mgmt/pgraph"
 )
 
 func TestExprCallSpeculationIsolation(t *testing.T) {
@@ -358,5 +359,83 @@ func TestStmtCopyNeverSharesGraphState(t *testing.T) {
 	}
 	if name := prog0.Body[0].(*StmtRes).Name; name != str {
 		t.Errorf("func Copy did not share a static expression")
+	}
+}
+
+func TestOrderingNestedShadowedCycle(t *testing.T) {
+	// if true {
+	//   $y = [$x, $external]
+	//   $x = $y
+	// }
+	// $outside = $x
+	// $x = []
+	innerXUse := &ExprVar{Name: "x"}
+	innerXUse.Locate(1, 8, 1, 10)
+	yUse := &ExprVar{Name: "y"}
+	yUse.Locate(2, 7, 2, 9)
+	externalUse := &ExprVar{Name: "external"}
+	list := &ExprList{Elements: []interfaces.Expr{innerXUse, externalUse}}
+	list.Locate(1, 7, 1, 22)
+	y := &StmtBind{Ident: "y", Value: list}
+	y.Locate(1, 2, 1, 22)
+	innerX := &StmtBind{Ident: "x", Value: yUse}
+	innerX.Locate(2, 2, 2, 9)
+	nested := &StmtProg{Body: []interfaces.Stmt{y, innerX}}
+	branch := &StmtIf{Condition: &ExprBool{V: true}, ThenBranch: nested}
+	outerXUse := &ExprVar{Name: "x"}
+	outerX := &StmtBind{Ident: "x", Value: &ExprList{}}
+	prog := &StmtProg{Body: []interfaces.Stmt{
+		branch,
+		&StmtBind{Ident: "outside", Value: outerXUse},
+		outerX,
+	}}
+
+	graph, err := pgraph.NewGraph("ordering")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A standalone literal has no dependency edges to add it implicitly.
+	isolated := &ExprInt{V: 42}
+	if _, err := isolated.Ordering(graph, nil); err != nil {
+		t.Fatalf("ordering literal: %v", err)
+	}
+	unused := &StmtBind{Ident: "unused", Value: &ExprList{}}
+	consumes, err := prog.Ordering(graph, map[string]interfaces.Node{
+		varOrderingPrefix + "unused": unused,
+	})
+	if err != nil {
+		t.Fatalf("ordering program: %v", err)
+	}
+	if !graph.HasVertex(isolated) || len(graph.Adjacency()[isolated]) != 0 || len(graph.ReverseAdjacency()[isolated]) != 0 {
+		t.Error("standalone literal is not an isolated vertex")
+	}
+	if graph.HasVertex(unused) {
+		t.Error("an unused inherited producer was added to the graph")
+	}
+	if len(consumes) != 1 || consumes[externalUse] != varOrderingPrefix+"external" {
+		t.Errorf("pending consumes = %v, want only $external", consumes)
+	}
+
+	// The inner program overwrites each child edge between the same endpoints.
+	// If a child label survives, cycle diagnostics miss that use site.
+	for _, pair := range [][2]interfaces.Node{{innerX, innerXUse}, {y, yUse}} {
+		src, dst := pair[0], pair[1]
+		if edge := graph.FindEdge(src, dst); edge == nil || edge.String() != orderingProdConsEdge2 {
+			t.Errorf("edge %s -> %s = %v, want %s", src, dst, edge, orderingProdConsEdge2)
+		}
+	}
+	if graph.FindEdge(outerX, innerXUse) != nil || graph.FindEdge(innerX, outerXUse) != nil ||
+		graph.FindEdge(outerX, outerXUse) == nil {
+		t.Error("inner and outer uses of $x did not resolve to their own bindings")
+	}
+	for _, pair := range [][2]interfaces.Node{{externalUse, list}, {branch.Condition, nested}, {nested, branch}, {branch, prog}} {
+		if graph.FindEdge(pair[0], pair[1]) == nil {
+			t.Errorf("missing dependency %s -> %s", pair[0], pair[1])
+		}
+	}
+
+	_, err = graph.DeterministicTopologicalSort()
+	if refs := cycleReferenceNodes(graph, err); len(refs) != 2 || refs[0] != innerXUse || refs[1] != yUse {
+		t.Errorf("cycle reference sites = %v, want the inner $x and $y uses in source order (sort error: %v)", refs, err)
 	}
 }

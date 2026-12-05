@@ -80,10 +80,11 @@ type Stmt interface {
 	// TODO: do we need an error in the signature?
 	Copy() (Stmt, error)
 
-	// Ordering returns a graph of the scope ordering that represents the
-	// data flow. This can be used in SetScope so that it knows the correct
-	// order to run it in.
-	Ordering(map[string]Node) (*pgraph.Graph, map[Node]string, error)
+	// Ordering adds scope dependencies to the caller-owned graph for this
+	// pass so SetScope can process nodes in dependency order. It returns
+	// the consumes to propagate to the caller. On error, the caller must
+	// discard the partially built graph.
+	Ordering(graph *pgraph.Graph, produces map[string]Node) (map[Node]string, error)
 
 	// SetScope sets the scope here and propagates it downwards.
 	SetScope(*Scope) error
@@ -126,10 +127,11 @@ type Expr interface {
 	// TODO: do we need an error in the signature?
 	Copy() (Expr, error)
 
-	// Ordering returns a graph of the scope ordering that represents the
-	// data flow. This can be used in SetScope so that it knows the correct
-	// order to run it in.
-	Ordering(map[string]Node) (*pgraph.Graph, map[Node]string, error)
+	// Ordering adds scope dependencies to the caller-owned graph for this
+	// pass so SetScope can process nodes in dependency order. It returns
+	// the consumes to propagate to the caller. On error, the caller must
+	// discard the partially built graph.
+	Ordering(graph *pgraph.Graph, produces map[string]Node) (map[Node]string, error)
 
 	// SetScope sets the scope here and propagates it downwards.
 	SetScope(*Scope, map[string]Expr) error
