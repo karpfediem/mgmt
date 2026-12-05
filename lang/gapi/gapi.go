@@ -49,7 +49,6 @@ import (
 	"github.com/purpleidea/mgmt/lang/download"
 	"github.com/purpleidea/mgmt/lang/format"
 	"github.com/purpleidea/mgmt/lang/format/astfmt"
-	"github.com/purpleidea/mgmt/lang/funcs/vars"
 	"github.com/purpleidea/mgmt/lang/inputs"
 	"github.com/purpleidea/mgmt/lang/interfaces"
 	"github.com/purpleidea/mgmt/lang/interpolate"
@@ -240,54 +239,13 @@ func (obj *GAPI) Cli(info *gapi.Info) (*gapi.Deploy, error) {
 			logf("ast: "+format, v...)
 		},
 	}
-	// some of this might happen *after* interpolate in SetScope or Unify...
-	if err := xast.Init(data); err != nil {
-		return nil, errwrap.Wrapf(err, "could not init and validate AST")
-	}
-
-	if debug {
-		logf("interpolating...")
-	}
-	// interpolate strings and other expansionable nodes in AST
-	iast, err := xast.Interpolate()
-	if err != nil {
-		return nil, errwrap.Wrapf(err, "could not interpolate AST")
-	}
-
 	hostname := ""
 	if h := info.Flags.Hostname; h != nil {
-		hostname = *h // it's optional, since this value is not used...
+		hostname = *h // optional; this value is not used during type checking
 	}
-	variables := map[string]interfaces.Expr{
-		"purpleidea": &ast.ExprStr{V: "hello world!"}, // james says hi
-		// TODO: change to a func when we can change hostname dynamically!
-		"hostname": &ast.ExprStr{V: hostname}, // NOTE: can be empty b/c not used
-	}
-	consts := ast.VarPrefixToVariablesScope(vars.ConstNamespace) // strips prefix!
-	addback := vars.ConstNamespace + interfaces.ModuleSep        // add it back...
-	variables, err = ast.MergeExprMaps(variables, consts, addback)
+	iast, err := lang.ScopeProgram(xast, data, hostname)
 	if err != nil {
-		return nil, errwrap.Wrapf(err, "couldn't merge in consts")
-	}
-
-	// top-level, built-in, initial global scope
-	scope := &interfaces.Scope{
-		Variables: variables,
-		// all the built-in top-level, core functions enter here...
-		Functions: ast.FuncPrefixToFunctionsScope(""), // runs funcs.LookupPrefix
-	}
-
-	if debug {
-		logf("scope building...")
-	}
-	// propagate the scope down through the AST...
-	// We use SetScope because it follows all of the imports through. I did
-	// not think we needed to pass in an initial scope because the download
-	// operation should not depend on any initial scope values, since those
-	// would all be runtime changes, and we do not support dynamic imports,
-	// however, we need to since we're doing type unification to err early!
-	if err := iast.SetScope(scope); err != nil { // empty initial scope!
-		return nil, errwrap.Wrapf(err, "could not set scope")
+		return nil, err
 	}
 
 	// Previously the `get` command would stop here.

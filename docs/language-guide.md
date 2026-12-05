@@ -15,8 +15,12 @@ and pass `lsp` as the only argument. The server communicates over standard
 input and output; no separate server executable is needed.
 
 Run `mgmt lsp --help` to check whether your installed `mgmt` supports the
-command. The server reports syntax diagnostics for open documents without
-running their code or applying any configuration.
+command. The server reports syntax diagnostics for open documents. On a
+variable used as a value, Go to Definition selects its declaration when
+available, and Hover shows its statically checked type when known. These
+features use the current text of open `.mcl` files, including unsaved edits.
+Open any imported local `.mcl` files you want the server to analyze. The
+server does not run code, fetch modules, or apply configuration.
 
 ## Theory
 

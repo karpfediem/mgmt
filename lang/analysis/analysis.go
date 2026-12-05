@@ -1,0 +1,390 @@
+// Mgmt
+// Copyright (C) James Shubin and the project contributors
+// Written by James Shubin <james@shubin.ca> and the project contributors
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+//
+// Additional permission under GNU GPL version 3 section 7
+//
+// If you modify this program, or any covered work, by linking or combining it
+// with embedded mcl code and modules (and that the embedded mcl code and
+// modules which link with this program, contain a copy of their source code in
+// the authoritative form) containing parts covered by the terms of any other
+// license, the licensors of this program grant you additional permission to
+// convey the resulting work. Furthermore, the licensors of this program grant
+// the original author, James Shubin, additional permission to update this
+// additional permission if he deems it necessary to achieve the goals of this
+// additional permission.
+
+// Package analysis exposes source information from the static compiler phases.
+package analysis
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	_ "github.com/purpleidea/mgmt/engine/resources" // register compiler-visible resource schemas
+	"github.com/purpleidea/mgmt/lang"
+	"github.com/purpleidea/mgmt/lang/ast"
+	"github.com/purpleidea/mgmt/lang/inputs"
+	"github.com/purpleidea/mgmt/lang/interfaces"
+	"github.com/purpleidea/mgmt/lang/interpolate"
+	"github.com/purpleidea/mgmt/lang/parser"
+	"github.com/purpleidea/mgmt/lang/types"
+	"github.com/purpleidea/mgmt/lang/unification"
+	"github.com/purpleidea/mgmt/pgraph"
+	"github.com/purpleidea/mgmt/util"
+)
+
+// Span selects a half-open range [Start, End) in the original UTF-8 bytes.
+type Span struct {
+	Path       string
+	Start, End int
+}
+
+// Reference describes a variable use. Declaration selects just the name, not
+// its leading '$'. It is zero when there is no unique source declaration. Type
+// is empty if the compiler did not check this use or its instances disagree.
+type Reference struct {
+	Declaration Span
+	Type        string
+}
+
+// Result is the index of variable uses in a scoped source snapshot.
+type Result struct {
+	uses map[string][]occurrence
+}
+
+type occurrence struct {
+	start, end int
+	reference  Reference
+}
+
+// Lookup returns the variable use at a byte offset, if one was observed. Its
+// declaration and type can be unavailable independently of each other.
+func (r *Result) Lookup(path string, byteOffset int) (Reference, bool) {
+	uses := r.uses[filepath.Clean(path)]
+	i := sort.Search(len(uses), func(i int) bool { return uses[i].start > byteOffset }) - 1
+	if i < 0 || byteOffset >= uses[i].end {
+		return Reference{}, false
+	}
+	return uses[i].reference, true
+}
+
+// Analyze runs parsing, expansion, scoping, and type checking on a snapshot
+// of absolute logical .mcl paths and their original contents. File imports are
+// resolved against that snapshot, not the host filesystem. On a type checking
+// error it returns a scoped result with no types alongside the error. Parse or
+// scope errors return no result.
+func Analyze(ctx context.Context, entry string, files map[string]string) (*Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	fs := util.NewMemFs()
+	sources := make(map[string]*source, len(files))
+	for path, text := range files {
+		if !filepath.IsAbs(path) || filepath.Ext(path) != interfaces.DotFileNameExtension {
+			return nil, fmt.Errorf("invalid snapshot path %q: expected an absolute .mcl path", path)
+		}
+		path = filepath.Clean(path)
+		if _, ok := sources[path]; ok {
+			return nil, fmt.Errorf("duplicate snapshot path %q", path)
+		}
+		if err := fs.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return nil, err
+		}
+		if err := fs.WriteFile(path, []byte(text), 0644); err != nil {
+			return nil, err
+		}
+		sources[path] = &source{text: text}
+	}
+	entry = filepath.Clean(entry)
+	if _, ok := sources[entry]; !ok {
+		return nil, fmt.Errorf("entry %q is not in the source snapshot", entry)
+	}
+	input, err := inputs.ParseInput(entry, fs)
+	if err != nil {
+		return nil, err
+	}
+
+	// Like the editor's syntax check, allow a buffer without the final LF.
+	// The added byte is never stored in the FS or included in a source span.
+	parse := func(reader io.Reader) (interfaces.Stmt, error) {
+		return parser.LexParse(io.MultiReader(reader, strings.NewReader("\n")))
+	}
+	program, err := parse(bytes.NewReader(input.Main))
+	if err != nil {
+		return nil, fmt.Errorf("could not parse %s: %w", entry, err)
+	}
+	importGraph, err := pgraph.NewGraph("importGraph")
+	if err != nil {
+		return nil, err
+	}
+	root := &pgraph.SelfVertex{Graph: importGraph}
+	importGraph.AddVertex(root)
+
+	trace := newBindingTrace(fs, sources)
+	logf := func(string, ...interface{}) {}
+	data := &interfaces.Data{
+		Fs:                    input.FS,
+		FsURI:                 input.FS.URI(),
+		Base:                  input.Base,
+		Files:                 input.Files,
+		Imports:               root,
+		Metadata:              input.Metadata,
+		Modules:               "/" + interfaces.ModuleDirectory,
+		LexParser:             parse,
+		StrInterpolater:       interpolate.StrInterpolate,
+		Logf:                  logf,
+		StaticOnly:            true,
+		OnVariableBinding:     trace.bound,
+		OnVariableDeclaration: trace.declared,
+	}
+	scoped, err := lang.ScopeProgram(program, data, "")
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	solver, err := unification.LookupDefault()
+	if err != nil {
+		return trace.result(nil), err
+	}
+	capture := &solverCapture{Solver: solver}
+	unifier := &unification.Unifier{
+		AST:          scoped,
+		Solver:       capture,
+		UnifiedState: types.NewUnifiedState(),
+		Logf:         logf,
+	}
+	if err := unifier.Unify(ctx); err != nil {
+		return trace.result(nil), fmt.Errorf("could not unify types: %w", err)
+	}
+	return trace.result(capture.solution), nil
+}
+
+// Keep the per-expression solution, but only expose it when Unify also
+// completes the writeback (including the checks made by SetType).
+type solverCapture struct {
+	unification.Solver
+	solution *unification.InvariantSolution
+}
+
+func (s *solverCapture) Solve(ctx context.Context, data *unification.Data) (*unification.InvariantSolution, error) {
+	solution, err := s.Solver.Solve(ctx, data)
+	s.solution = solution
+	return solution, err
+}
+
+type binding struct {
+	use, target interfaces.Expr
+}
+
+type bindingTrace struct {
+	fs           *util.AferoFs
+	sources      map[string]*source
+	uses         map[interfaces.Expr]Span
+	bindings     []binding
+	declarations map[interfaces.Expr]Span
+}
+
+func newBindingTrace(fs *util.AferoFs, sources map[string]*source) *bindingTrace {
+	return &bindingTrace{
+		fs:           fs,
+		sources:      sources,
+		uses:         make(map[interfaces.Expr]Span),
+		declarations: make(map[interfaces.Expr]Span),
+	}
+}
+
+func (t *bindingTrace) bound(use, target interfaces.Expr) {
+	if _, exists := t.uses[use]; !exists {
+		v, ok := use.(*ast.ExprVar)
+		if !ok {
+			return
+		}
+		file, path, start, ok := t.start(&v.Textarea)
+		if !ok {
+			return
+		}
+		end, ok := file.offset(v.End())
+		if !ok || end <= start || !matchesUse(file.text[start:end], v.Name) {
+			return
+		}
+		t.uses[use] = Span{Path: path, Start: start, End: end}
+	}
+	t.bindings = append(t.bindings, binding{use, target})
+}
+
+func (t *bindingTrace) declared(target interfaces.Expr, name string, location *interfaces.Textarea) {
+	file, path, start, ok := t.start(location)
+	if !ok || start == len(file.text) {
+		return
+	}
+	if file.text[start] == '$' {
+		suffix := file.text[start+1:]
+		start = len(file.text) - len(strings.TrimLeft(suffix, " \t"))
+	}
+	end := start + len(name)
+	if name == "" || !strings.HasPrefix(file.text[start:], name) ||
+		(end < len(file.text) && identifierByte(file.text[end])) {
+		return
+	}
+	span := Span{Path: path, Start: start, End: end}
+	if previous, exists := t.declarations[target]; exists && previous != span {
+		span = Span{}
+	}
+	t.declarations[target] = span
+}
+
+func (t *bindingTrace) start(location *interfaces.Textarea) (*source, string, int, bool) {
+	if location == nil || !location.IsSet() {
+		return nil, "", 0, false
+	}
+	origin := location.SourceFile()
+	// Embedded modules can have the same logical paths as snapshot files.
+	if origin.FS != t.fs {
+		return nil, "", 0, false
+	}
+	path := filepath.Clean(origin.Path)
+	file, ok := t.sources[path]
+	if !ok {
+		return nil, "", 0, false
+	}
+	start, ok := file.offset(location.Pos())
+	return file, path, start, ok
+}
+
+func (t *bindingTrace) result(solution *unification.InvariantSolution) *Result {
+	groups := make(map[Span]Reference)
+	for _, binding := range t.bindings {
+		span := t.uses[binding.use]
+		declaration := t.declarations[binding.target]
+		if existing, seen := groups[span]; seen && existing.Declaration != declaration {
+			declaration = Span{}
+		}
+		groups[span] = Reference{Declaration: declaration}
+	}
+	if solution != nil {
+		// Prototypes that were scoped but never instantiated have no solver
+		// solution. They can provide a declaration, but not a type.
+		checked := make(map[Span]string)
+		for _, solved := range solution.Solutions {
+			span, ok := t.uses[solved.Expr]
+			if !ok {
+				continue
+			}
+			previous, seen := checked[span]
+			if seen && previous == "" {
+				continue // once unknown or conflicting, it stays so
+			}
+			typ := ""
+			if solved.Type != nil && !solved.Type.HasUni() {
+				typ = solved.Type.String()
+			}
+			if seen && previous != typ {
+				typ = ""
+			}
+			checked[span] = typ
+		}
+		for span, typ := range checked {
+			ref := groups[span]
+			ref.Type = typ
+			groups[span] = ref
+		}
+	}
+
+	result := &Result{uses: make(map[string][]occurrence)}
+	for span, ref := range groups {
+		result.uses[span.Path] = append(result.uses[span.Path], occurrence{span.Start, span.End, ref})
+	}
+	for _, uses := range result.uses {
+		sort.Slice(uses, func(i, j int) bool { return uses[i].start < uses[j].start })
+	}
+	return result
+}
+
+// matchesUse verifies the compiler's span against the written variable. Plain
+// lexer tokens allow spaces and tabs between '$', identifiers, and dots.
+// Interpolation holes already point at the bare name in the original string.
+func matchesUse(text, name string) bool {
+	if text == name {
+		return true
+	}
+	text, ok := strings.CutPrefix(text, "$")
+	if !ok {
+		return false
+	}
+	for {
+		part, rest, dotted := strings.Cut(name, interfaces.ModuleSep)
+		text, ok = strings.CutPrefix(strings.TrimLeft(text, " \t"), part)
+		if !ok || !dotted {
+			return ok && text == ""
+		}
+		text, ok = strings.CutPrefix(strings.TrimLeft(text, " \t"), interfaces.ModuleSep)
+		if !ok {
+			return false
+		}
+		name = rest
+	}
+}
+
+func identifierByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
+}
+
+type source struct {
+	text  string
+	lines []int // lazily built offsets of line starts
+}
+
+// offset converts the compiler's zero-based row and rune column into a byte
+// offset, without treating a Unicode character as multiple columns.
+func (s *source) offset(row, col int) (int, bool) {
+	if s.lines == nil {
+		s.lines = append(s.lines, 0)
+		for start := 0; start < len(s.text); {
+			i := strings.IndexByte(s.text[start:], '\n')
+			if i < 0 {
+				break
+			}
+			start += i + 1
+			s.lines = append(s.lines, start)
+		}
+	}
+	if row < 0 || row >= len(s.lines) || col < 0 {
+		return 0, false
+	}
+	start := s.lines[row]
+	end := len(s.text)
+	if row+1 < len(s.lines) {
+		end = s.lines[row+1] - 1
+	}
+	line := s.text[start:end]
+	for i := range line {
+		if col == 0 {
+			return start + i, true
+		}
+		col--
+	}
+	return end, col == 0
+}

@@ -190,6 +190,10 @@ type Data struct {
 	// system to manage file resources or other aspects.
 	Fs engine.Fs
 
+	// Source overrides the source location of the AST without changing
+	// the filesystem used to resolve its imports.
+	Source *SourceFile
+
 	// FsURI is the fs URI of the active filesystem. This is useful to pass
 	// to the engine.World API for further consumption.
 	FsURI string
@@ -244,6 +248,17 @@ type Data struct {
 	// cycles.
 	StrInterpolater func(string, *Textarea, *Data) (Expr, error)
 
+	// OnVariableBinding, when non-nil, observes a variable use and the
+	// exact expression selected for it by scope resolution.
+	OnVariableBinding func(use Expr, target Expr)
+
+	// OnVariableDeclaration, when non-nil, observes a scoped variable
+	// target and the source location beginning at its declaration.
+	OnVariableDeclaration func(target Expr, name string, location *Textarea)
+
+	// StaticOnly prevents speculative function calls during compilation.
+	StaticOnly bool
+
 	//World engine.World // TODO: do we need this?
 
 	// Prefix provides a unique path prefix that we can namespace in. It is
@@ -274,6 +289,9 @@ func (obj *Data) AbsFilename() string {
 func (obj *Data) SourceFile() *SourceFile {
 	if obj == nil { // for tests
 		return &SourceFile{}
+	}
+	if obj.Source != nil {
+		return obj.Source
 	}
 	return &SourceFile{
 		FS:   obj.Fs,

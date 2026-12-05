@@ -27,7 +27,7 @@
 // additional permission if he deems it necessary to achieve the goals of this
 // additional permission.
 
-// Package lsp serves editor diagnostics for the MCL language.
+// Package lsp serves editor diagnostics and variable references for MCL.
 package lsp
 
 import (
@@ -73,14 +73,22 @@ type syncOptions struct {
 }
 
 type capabilities struct {
-	PositionEncoding string      `json:"positionEncoding"`
-	TextDocumentSync syncOptions `json:"textDocumentSync"`
+	PositionEncoding   string      `json:"positionEncoding"`
+	TextDocumentSync   syncOptions `json:"textDocumentSync"`
+	DefinitionProvider bool        `json:"definitionProvider"`
+	HoverProvider      bool        `json:"hoverProvider"`
 }
 
 type document struct {
 	URI     string  `json:"uri"`
 	Version *int32  `json:"version"`
 	Text    *string `json:"text"`
+}
+
+type openDocument struct {
+	path    string
+	text    string
+	version int32
 }
 
 type documentChange struct {
@@ -97,9 +105,10 @@ const (
 )
 
 type server struct {
-	out      io.Writer
-	state    sessionState
-	versions map[string]int32
+	out        io.Writer
+	state      sessionState
+	documents  map[string]openDocument
+	references *referenceSnapshot
 }
 
 // Serve runs a single LSP session on in and out. It writes only framed JSON-RPC
@@ -107,7 +116,7 @@ type server struct {
 // caller retains ownership of both streams. Cancellation is checked between
 // messages; the caller must unblock any pending I/O to interrupt it promptly.
 func Serve(ctx context.Context, in io.Reader, out io.Writer) error {
-	s := server{out: out, versions: make(map[string]int32)}
+	s := server{out: out, documents: make(map[string]openDocument)}
 	reader := bufio.NewReaderSize(in, maxHeaderBytes)
 	for ctx.Err() == nil {
 		body, err := readFrame(reader)
@@ -120,7 +129,7 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		exit, err := s.handle(body)
+		exit, err := s.handle(ctx, body)
 		if exit || err != nil {
 			return err
 		}
@@ -128,7 +137,7 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	return ctx.Err()
 }
 
-func (s *server) handle(body []byte) (bool, error) {
+func (s *server) handle(ctx context.Context, body []byte) (bool, error) {
 	if !utf8.Valid(body) {
 		return false, s.fail(nil, codeParseError, "Parse error")
 	}
@@ -144,7 +153,7 @@ func (s *server) handle(body []byte) (bool, error) {
 		return false, s.fail(nil, codeInvalidRequest, "Invalid Request")
 	}
 	if len(msg.ID) != 0 {
-		return false, s.request(*msg.Method, msg.ID, msg.Params)
+		return false, s.request(ctx, *msg.Method, msg.ID, msg.Params)
 	}
 	if *msg.Method == "exit" {
 		if s.state != shutDown {
@@ -168,7 +177,7 @@ func validID(id json.RawMessage) bool {
 	return b == 'n' || b == '"' || b == '-' || b >= '0' && b <= '9'
 }
 
-func (s *server) request(method string, id, params json.RawMessage) error {
+func (s *server) request(ctx context.Context, method string, id, params json.RawMessage) error {
 	if s.state == shutDown {
 		return s.fail(id, codeInvalidRequest, "Server has shut down")
 	}
@@ -187,8 +196,10 @@ func (s *server) request(method string, id, params json.RawMessage) error {
 			Capabilities capabilities `json:"capabilities"`
 		}{
 			Capabilities: capabilities{
-				PositionEncoding: "utf-16",
-				TextDocumentSync: syncOptions{OpenClose: true, Change: 1}, // Full sync.
+				PositionEncoding:   "utf-16",
+				TextDocumentSync:   syncOptions{OpenClose: true, Change: 1}, // Full sync.
+				DefinitionProvider: true,
+				HoverProvider:      true,
 			},
 		}
 		s.state = initialized
@@ -200,6 +211,9 @@ func (s *server) request(method string, id, params json.RawMessage) error {
 		}
 		s.state = shutDown
 		return writeFrame(s.out, response{JSONRPC: jsonRPCVersion, ID: id, Result: json.RawMessage("null")})
+
+	case "textDocument/definition", "textDocument/hover":
+		return s.referenceRequest(ctx, method, id, params)
 
 	default:
 		return s.fail(id, codeMethodNotFound, "Method not found")
@@ -227,7 +241,11 @@ func (s *server) notify(method string, params json.RawMessage) error {
 		if doc.URI == "" || doc.Version == nil || doc.Text == nil {
 			return nil
 		}
-		s.versions[doc.URI] = *doc.Version
+		if prev, open := s.documents[doc.URI]; open && *doc.Version <= prev.version {
+			return nil
+		}
+		s.documents[doc.URI] = openDocument{path: documentPath(doc.URI), text: *doc.Text, version: *doc.Version}
+		s.references = nil
 		return s.publish(doc.URI, doc.Version, syntaxDiagnostics(*doc.Text))
 
 	case "textDocument/didChange":
@@ -239,8 +257,8 @@ func (s *server) notify(method string, params json.RawMessage) error {
 			return nil
 		}
 		doc := p.TextDocument
-		prev, open := s.versions[doc.URI]
-		if !open || doc.Version == nil || *doc.Version <= prev || len(p.ContentChanges) == 0 {
+		prev, open := s.documents[doc.URI]
+		if !open || doc.Version == nil || *doc.Version <= prev.version || len(p.ContentChanges) == 0 {
 			return nil
 		}
 		for _, change := range p.ContentChanges {
@@ -249,7 +267,9 @@ func (s *server) notify(method string, params json.RawMessage) error {
 			}
 		}
 		text := *p.ContentChanges[len(p.ContentChanges)-1].Text
-		s.versions[doc.URI] = *doc.Version
+		prev.text, prev.version = text, *doc.Version
+		s.documents[doc.URI] = prev
+		s.references = nil
 		return s.publish(doc.URI, doc.Version, syntaxDiagnostics(text))
 
 	case "textDocument/didClose":
@@ -260,10 +280,11 @@ func (s *server) notify(method string, params json.RawMessage) error {
 			return nil
 		}
 		uri := p.TextDocument.URI
-		if _, open := s.versions[uri]; !open {
+		if _, open := s.documents[uri]; !open {
 			return nil
 		}
-		delete(s.versions, uri)
+		delete(s.documents, uri)
+		s.references = nil
 		return s.publish(uri, nil, nil)
 
 	default:

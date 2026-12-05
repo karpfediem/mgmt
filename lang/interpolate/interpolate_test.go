@@ -50,6 +50,52 @@ import (
 	"github.com/sanity-io/litter"
 )
 
+func TestInterpolateVariableLocations(t *testing.T) {
+	const source = `$rendered = "π" + "🦊\t${same} \${same}\n
+λ\\${same}"
+`
+	prog, err := parser.LexParse(strings.NewReader(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := &interfaces.Data{
+		Base:            "/workspace/",
+		Metadata:        &interfaces.Metadata{Main: "main.mcl"},
+		StrInterpolater: StrInterpolate,
+		Logf:            t.Logf,
+	}
+	if err := prog.Init(data); err != nil {
+		t.Fatal(err)
+	}
+	expanded, err := prog.Interpolate()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var vars []*ast.ExprVar
+	if err := expanded.Apply(func(n interfaces.Node) error {
+		if v, ok := n.(*ast.ExprVar); ok {
+			vars = append(vars, v)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := [][3]int{{0, 24, 28}, {1, 5, 9}}
+	if len(vars) != len(want) {
+		t.Fatalf("got %d variables, want %d", len(vars), len(want))
+	}
+	for i, v := range vars {
+		line, col := v.Pos()
+		endLine, endCol := v.End()
+		if v.Name != "same" || v.Path() != "/workspace/main.mcl" ||
+			endLine != line || [3]int{line, col, endCol} != want[i] {
+			t.Errorf("variable %d: got %q at %s %d:%d–%d:%d; want same at /workspace/main.mcl %d:%d–%d:%d",
+				i, v.Name, v.Path(), line, col, endLine, endCol, want[i][0], want[i][1], want[i][0], want[i][2])
+		}
+	}
+}
+
 func TestInterpolate0(t *testing.T) {
 	type test struct { // an individual test
 		name string

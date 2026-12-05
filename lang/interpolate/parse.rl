@@ -43,6 +43,15 @@ import (
 // are required.
 // XXX: Pull dollar sign and curly chars from VarPrefix and other constants.
 func Parse(data string) (out Stream, _ error) {
+	return parse(data, false)
+}
+
+type locatedVariable struct {
+	Variable
+	start int // byte offset of the name in data
+}
+
+func parse(data string, locateVars bool) (out Stream, _ error) {
 	var (
 		// variables used by Ragel
 		cs  = 0 // current state
@@ -147,7 +156,14 @@ func Parse(data string) (out Stream, _ error) {
 
 		# Tokens are the two possible components in a string. Either a
 		# literal or a variable reference.
-		token = (var @{ t = v }) | (lit @{ t = l });
+		token = (var @{
+			if locateVars {
+				// fpc points at the closing brace, just after the name.
+				t = locatedVariable{Variable: v, start: fpc - len(v.Name)}
+			} else {
+				t = v
+			}
+		}) | (lit @{ t = l });
 
 		main := (token %{ out = append(out, t) })**;
 

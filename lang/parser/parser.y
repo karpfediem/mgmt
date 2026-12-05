@@ -2031,6 +2031,8 @@ dotted_identifier:
 	{
 		posLast(yylex, yyDollar) // our pos
 		$$.str = $1.str + interfaces.ModuleSep + $3.str
+		$$.endRow = $3.endRow
+		$$.endCol = $3.endCol
 	}
 ;
 // there are different ways the lexer/parser might choose to represent this...

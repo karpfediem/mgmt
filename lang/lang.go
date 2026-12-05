@@ -116,6 +116,48 @@ type Lang struct {
 	errMutex *sync.Mutex // guards err
 }
 
+// ScopeProgram initializes, expands, and resolves a parsed program. It returns
+// the scoped tree, before type checking or any runtime graph construction.
+func ScopeProgram(program interfaces.Stmt, data *interfaces.Data, hostname string) (interfaces.Stmt, error) {
+	if err := program.Init(data); err != nil {
+		return nil, errwrap.Wrapf(err, "could not init and validate AST")
+	}
+	if data.Debug {
+		data.Logf("interpolating...")
+	}
+	expanded, err := program.Interpolate()
+	if err != nil {
+		return nil, errwrap.Wrapf(err, "could not interpolate AST")
+	}
+	scope, err := initialScope(hostname)
+	if err != nil {
+		return nil, err
+	}
+	if data.Debug {
+		data.Logf("scope building...")
+	}
+	if err := expanded.SetScope(scope); err != nil {
+		return nil, errwrap.Wrapf(err, "could not set scope")
+	}
+	return expanded, nil
+}
+
+func initialScope(hostname string) (*interfaces.Scope, error) {
+	variables := map[string]interfaces.Expr{
+		"purpleidea": &ast.ExprStr{V: "hello world!"},
+		"hostname":   &ast.ExprStr{V: hostname},
+	}
+	consts := ast.VarPrefixToVariablesScope(vars.ConstNamespace)
+	variables, err := ast.MergeExprMaps(variables, consts, vars.ConstNamespace+interfaces.ModuleSep)
+	if err != nil {
+		return nil, errwrap.Wrapf(err, "couldn't merge in consts")
+	}
+	return &interfaces.Scope{
+		Variables: variables,
+		Functions: ast.FuncPrefixToFunctionsScope(""),
+	}, nil
+}
+
 // Init initializes the lang struct, and starts up the initial input parsing.
 // NOTE: The trick is that we need to get the list of funcs to watch AND start
 // watching them, *before* we pull their values, that way we'll know if they
@@ -223,24 +265,9 @@ func (obj *Lang) Init(ctx context.Context) error {
 	obj.Logf("interpolating took: %s", time.Since(timing))
 	obj.ast = iast
 
-	variables := map[string]interfaces.Expr{
-		"purpleidea": &ast.ExprStr{V: "hello world!"}, // james says hi
-		// TODO: change to a func when we can change hostname dynamically!
-		"hostname": &ast.ExprStr{V: obj.Hostname},
-	}
-	// TODO: pass `data` into ast.VarPrefixToVariablesScope ?
-	consts := ast.VarPrefixToVariablesScope(vars.ConstNamespace) // strips prefix!
-	addback := vars.ConstNamespace + interfaces.ModuleSep        // add it back...
-	variables, err = ast.MergeExprMaps(variables, consts, addback)
+	scope, err := initialScope(obj.Hostname)
 	if err != nil {
-		return errwrap.Wrapf(err, "couldn't merge in consts")
-	}
-
-	// top-level, built-in, initial global scope
-	scope := &interfaces.Scope{
-		Variables: variables,
-		// all the built-in top-level, core functions enter here...
-		Functions: ast.FuncPrefixToFunctionsScope(""), // runs funcs.LookupPrefix
+		return err
 	}
 
 	if obj.Debug {

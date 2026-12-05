@@ -3929,6 +3929,7 @@ func (obj *StmtFor) SetScope(scope *interfaces.Scope) error {
 		startLine, startColumn := obj.IndexTextarea.Pos()
 		endLine, endColumn := obj.IndexTextarea.End()
 		obj.indexParam.Locate(startLine, startColumn, endLine, endColumn)
+		observeVariableDeclaration(obj.data, obj.indexParam, obj.Index, &obj.indexParam.Textarea)
 	}
 
 	typExprValue := obj.TypeValue
@@ -3947,6 +3948,7 @@ func (obj *StmtFor) SetScope(scope *interfaces.Scope) error {
 		startLine, startColumn := obj.ValueTextarea.Pos()
 		endLine, endColumn := obj.ValueTextarea.End()
 		obj.valueParam.Locate(startLine, startColumn, endLine, endColumn)
+		observeVariableDeclaration(obj.data, obj.valueParam, obj.Value, &obj.valueParam.Textarea)
 	}
 
 	newScope := scope.Copy()
@@ -4444,6 +4446,7 @@ func (obj *StmtForKV) SetScope(scope *interfaces.Scope) error {
 		startLine, startColumn := obj.KeyTextarea.Pos()
 		endLine, endColumn := obj.KeyTextarea.End()
 		obj.keyParam.Locate(startLine, startColumn, endLine, endColumn)
+		observeVariableDeclaration(obj.data, obj.keyParam, obj.Key, &obj.keyParam.Textarea)
 	}
 
 	typExprVal := obj.TypeVal
@@ -4462,6 +4465,7 @@ func (obj *StmtForKV) SetScope(scope *interfaces.Scope) error {
 		startLine, startColumn := obj.ValTextarea.Pos()
 		endLine, endColumn := obj.ValTextarea.End()
 		obj.valParam.Locate(startLine, startColumn, endLine, endColumn)
+		observeVariableDeclaration(obj.data, obj.valParam, obj.Val, &obj.valParam.Textarea)
 	}
 
 	newScope := scope.Copy()
@@ -5345,7 +5349,15 @@ func (obj *StmtProg) importSystemScope(name string) (*interfaces.Scope, error) {
 		//obj.data.Logf("import: %s", ?) // TODO: add this for symmetry?
 		// init and validate the structure of the AST
 		// some of this might happen *after* interpolate in SetScope or later...
-		if err := ast.Init(obj.data); err != nil {
+		data := obj.data
+		if data.StaticOnly || data.OnVariableBinding != nil || data.OnVariableDeclaration != nil {
+			// This asset is not part of the importing source file,
+			// even though it inherits the importer's compiler context.
+			assetData := *data
+			assetData.Source = &interfaces.SourceFile{Path: p}
+			data = &assetData
+		}
+		if err := ast.Init(data); err != nil {
 			return nil, errwrap.Wrapf(err, "could not init and validate AST")
 		}
 
@@ -5486,6 +5498,10 @@ func (obj *StmtProg) importScopeWithParsedInputs(input *inputs.ParsedInput, scop
 		LexParser:       obj.data.LexParser,
 		Downloader:      obj.data.Downloader,
 		StrInterpolater: obj.data.StrInterpolater,
+
+		OnVariableBinding:     obj.data.OnVariableBinding,
+		OnVariableDeclaration: obj.data.OnVariableDeclaration,
+		StaticOnly:            obj.data.StaticOnly,
 		//World: obj.data.World, // TODO: do we need this?
 
 		//Prefix: obj.Prefix, // TODO: add a path on?
@@ -5838,12 +5854,11 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 
 			binds[bind.Ident] = struct{}{} // mark as found in scope
 
+			var target interfaces.Expr
 			if loopScope.Iterated {
-				exprIterated := newExprIterated(bind.Ident, bind.Value)
-				loopScope.Variables[bind.Ident] = exprIterated
+				target = newExprIterated(bind.Ident, bind.Value)
 			} else {
-				// add to scope, (overwriting, aka shadowing is ok)
-				loopScope.Variables[bind.Ident] = &ExprTopLevel{
+				target = &ExprTopLevel{
 					Definition: &ExprSingleton{
 						Definition: bind.Value,
 
@@ -5852,6 +5867,9 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 					CapturedScope: capturedScope,
 				}
 			}
+			// Add to scope (shadowing a parent binding is OK).
+			loopScope.Variables[bind.Ident] = target
+			observeVariableDeclaration(bind.data, target, bind.Ident, &bind.Textarea)
 
 			if obj.data.Debug { // TODO: is this message ever useful?
 				obj.data.Logf("prog: set scope: bind collect: (%+v): %+v (%T) is %p", bind.Ident, bind.Value, bind.Value, bind.Value)
@@ -6593,6 +6611,17 @@ func (obj *StmtClass) Init(data *interfaces.Data) error {
 	return obj.Body.Init(data)
 }
 
+func (obj *StmtClass) observeArgDeclaration(target interfaces.Expr, arg *interfaces.Arg) {
+	if obj.data == nil || obj.data.OnVariableDeclaration == nil || !arg.IsSet() {
+		return
+	}
+	location := obj.Textarea // the parser only located the arg coordinates
+	startLine, startColumn := arg.Pos()
+	endLine, endColumn := arg.End()
+	location.Locate(startLine, startColumn, endLine, endColumn)
+	observeVariableDeclaration(obj.data, target, arg.Name, &location)
+}
+
 // Interpolate returns a new node (aka a copy) once it has been expanded. This
 // generally increases the size of the AST when it is used. It calls Interpolate
 // on any child elements and builds the new node with those new node contents.
@@ -7064,16 +7093,15 @@ func (obj *StmtInclude) SetScope(scope *interfaces.Scope) error {
 		// Add our args `include foo(42, "bar", true)` into the class scope.
 		for i, param := range obj.class.Args { // copy
 			// NOTE: similar to StmtProg.SetScope (StmtBind case)
-			obj.argsEnvKeys[i] = newExprIterated(
-				param.Name,
-				obj.Args[i],
-			)
-			newScope.Variables[param.Name] = obj.argsEnvKeys[i]
+			target := newExprIterated(param.Name, obj.Args[i])
+			obj.argsEnvKeys[i] = target
+			newScope.Variables[param.Name] = target
+			obj.class.observeArgDeclaration(target, param)
 		}
 	} else {
 		// Add our args `include foo(42, "bar", true)` into the class scope.
 		for i, param := range obj.class.Args { // copy
-			newScope.Variables[param.Name] = &ExprTopLevel{
+			target := &ExprTopLevel{
 				Definition: &ExprSingleton{
 					Definition: obj.Args[i],
 
@@ -7081,6 +7109,8 @@ func (obj *StmtInclude) SetScope(scope *interfaces.Scope) error {
 				},
 				CapturedScope: newScope,
 			}
+			newScope.Variables[param.Name] = target
+			obj.class.observeArgDeclaration(target, param)
 		}
 	}
 
@@ -7647,29 +7677,12 @@ func (obj *ExprStr) Init(data *interfaces.Data) error {
 // which need interpolation. If any are found, it returns a larger AST which has
 // a function which returns a string as its root. Otherwise it returns itself.
 func (obj *ExprStr) Interpolate() (interfaces.Expr, error) {
-	data := &interfaces.Data{
-		// TODO: add missing fields here if/when needed
-		Fs:       obj.data.Fs,
-		FsURI:    obj.data.FsURI,
-		Base:     obj.data.Base,
-		Files:    obj.data.Files,
-		Imports:  obj.data.Imports,
-		Metadata: obj.data.Metadata,
-		Modules:  obj.data.Modules,
-
-		LexParser:       obj.data.LexParser,
-		Downloader:      obj.data.Downloader,
-		StrInterpolater: obj.data.StrInterpolater,
-		//World: obj.data.World, // TODO: do we need this?
-
-		Prefix: obj.data.Prefix,
-		Debug:  obj.data.Debug,
-		Logf: func(format string, v ...interface{}) {
-			obj.data.Logf("interpolate: "+format, v...)
-		},
+	data := *obj.data
+	data.Logf = func(format string, v ...interface{}) {
+		obj.data.Logf("interpolate: "+format, v...)
 	}
 
-	result, err := obj.data.StrInterpolater(obj.V, &obj.Textarea, data)
+	result, err := obj.data.StrInterpolater(obj.V, &obj.Textarea, &data)
 	if err != nil {
 		return nil, err
 	}
@@ -9910,6 +9923,7 @@ func (obj *ExprFunc) SetScope(scope *interfaces.Scope, sctx map[string]interface
 				startLine, startColumn := arg.Pos()
 				endLine, endColumn := arg.End()
 				param.Locate(startLine, startColumn, endLine, endColumn)
+				observeVariableDeclaration(obj.data, param, arg.Name, &param.Textarea)
 			}
 			obj.params[i] = param
 			sctxBody[arg.Name] = param
@@ -11486,6 +11500,9 @@ func (obj *ExprCall) Value() (types.Value, error) {
 	if obj.V != nil { // XXX: is this useful or a good idea?
 		return obj.V, nil
 	}
+	if obj.data != nil && obj.data.StaticOnly {
+		return nil, funcs.ErrCantSpeculate
+	}
 
 	if obj.expr == nil {
 		return nil, fmt.Errorf("func value does not yet exist")
@@ -11682,13 +11699,15 @@ func (obj *ExprVar) SetScope(scope *interfaces.Scope, sctx map[string]interfaces
 		// so *now* we copy, since the original is shared with others.
 		obj.scope = obj.scope.Copy()
 		obj.scope.Variables[obj.Name] = monomorphicTarget
+		obj.observeBinding(monomorphicTarget)
 
 		// There is no need to scope-check the target, it's just an
 		// ExprParam with no internal references.
 		return nil
 	}
 
-	if _, exists := obj.scope.Variables[obj.Name]; !exists {
+	target, exists := obj.scope.Variables[obj.Name]
+	if !exists {
 		if obj.data.Debug || true { // TODO: leave this on permanently?
 			variableScopeFeedback(obj.scope, obj.data.Logf)
 		}
@@ -11698,7 +11717,20 @@ func (obj *ExprVar) SetScope(scope *interfaces.Scope, sctx map[string]interfaces
 
 	// This ExprVar refers to a top-level definition which has already been
 	// scope-checked, so we don't need to scope-check it again.
+	obj.observeBinding(target)
 	return nil
+}
+
+func (obj *ExprVar) observeBinding(target interfaces.Expr) {
+	if obj.data != nil && obj.data.OnVariableBinding != nil && obj.IsSet() && obj.Path() != "" {
+		obj.data.OnVariableBinding(obj, target)
+	}
+}
+
+func observeVariableDeclaration(data *interfaces.Data, target interfaces.Expr, name string, location *interfaces.Textarea) {
+	if data != nil && data.OnVariableDeclaration != nil && location.IsSet() && location.Path() != "" {
+		data.OnVariableDeclaration(target, name, location)
+	}
 }
 
 // SetType is used to set the type of this expression once it is known. This

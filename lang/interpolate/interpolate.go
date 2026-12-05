@@ -72,7 +72,7 @@ func StrInterpolate(str string, textarea *interfaces.Textarea, data *interfaces.
 // uses the ragel parser to perform the string interpolation. If there was
 // nothing to interpolate, this returns (nil, nil).
 func RagelInterpolate(str string, textarea *interfaces.Textarea, data *interfaces.Data) (interfaces.Expr, error) {
-	sequence, err := Parse(str)
+	sequence, err := parse(str, true)
 	if err != nil {
 		err := errwrap.Wrapf(err, "parser failed")
 		// Point the error at the string literal in the source, since
@@ -91,7 +91,10 @@ func RagelInterpolate(str string, textarea *interfaces.Textarea, data *interface
 		}
 	}
 
-	exprs := []interfaces.Expr{}
+	exprs := make([]interfaces.Expr, 0, len(sequence))
+	line, col := textarea.Pos()
+	col++ // the lexer strips the opening quote
+	offset := 0
 	for _, term := range sequence {
 
 		switch t := term.(type) {
@@ -102,11 +105,24 @@ func RagelInterpolate(str string, textarea *interfaces.Textarea, data *interface
 			}
 			exprs = append(exprs, expr)
 
-		case Variable:
-			expr := &ast.ExprVar{
-				Textarea: *textarea, // XXX: until we re-calculate
-				Name:     t.Name,
+		case locatedVariable:
+			area := *textarea
+			if area.IsSet() {
+				// Ragel counts raw bytes; Nex columns count runes.
+				// Walk only between successive holes, without unescaping.
+				for _, r := range str[offset:t.start] {
+					if r == '\n' {
+						line++
+						col = 0
+					} else {
+						col++
+					}
+				}
+				end := col + len(t.Name) // variable names are ASCII
+				area.Locate(line, col, line, end)
+				offset, col = t.start+len(t.Name), end
 			}
+			expr := &ast.ExprVar{Textarea: area, Name: t.Name}
 			exprs = append(exprs, expr)
 		default:
 			return nil, fmt.Errorf("unknown term (%T): %+v", t, t)
@@ -125,7 +141,18 @@ func RagelInterpolate(str string, textarea *interfaces.Textarea, data *interface
 		return nil, errwrap.Wrapf(err, "concat expr list failed")
 	}
 
-	return result, errwrap.Wrapf(result.Init(data), "init failed")
+	err = result.Init(data)
+	file := textarea.SourceFile()
+	if file.Path != "" || file.FS != nil {
+		// Init derives a source file from data. The holes belong to the
+		// original literal's source file, just like their coordinates.
+		for _, expr := range exprs {
+			if v, ok := expr.(*ast.ExprVar); ok {
+				v.SetSourceFile(file)
+			}
+		}
+	}
+	return result, errwrap.Wrapf(err, "init failed")
 }
 
 // HilInterpolate interpolates a string and returns the representative AST. This

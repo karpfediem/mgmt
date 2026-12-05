@@ -76,8 +76,10 @@ func TestServeLifecycle(t *testing.T) {
 
 	var init struct {
 		Capabilities struct {
-			PositionEncoding string `json:"positionEncoding"`
-			TextDocumentSync struct {
+			PositionEncoding   string `json:"positionEncoding"`
+			DefinitionProvider bool   `json:"definitionProvider"`
+			HoverProvider      bool   `json:"hoverProvider"`
+			TextDocumentSync   struct {
 				OpenClose bool `json:"openClose"`
 				Change    int  `json:"change"`
 			} `json:"textDocumentSync"`
@@ -87,7 +89,8 @@ func TestServeLifecycle(t *testing.T) {
 		t.Fatalf("initialize result: %v", err)
 	}
 	if string(replies[1].ID) != `"setup"` || init.Capabilities.PositionEncoding != "utf-16" ||
-		!init.Capabilities.TextDocumentSync.OpenClose || init.Capabilities.TextDocumentSync.Change != 1 {
+		!init.Capabilities.TextDocumentSync.OpenClose || init.Capabilities.TextDocumentSync.Change != 1 ||
+		!init.Capabilities.DefinitionProvider || !init.Capabilities.HoverProvider {
 		t.Fatalf("unexpected initialize response: %+v", replies[1])
 	}
 
@@ -105,11 +108,127 @@ func TestServeLifecycle(t *testing.T) {
 	if closed := checkDiagnostics(t, replies[5], "untitled:MCL", ""); len(closed) != 0 {
 		t.Fatalf("close should clear diagnostics: %+v", closed)
 	}
-	checkRPCError(t, replies[6], "9007199254740993", -32601)
+	checkRPCError(t, replies[6], "9007199254740993", -32602)
 	if string(replies[7].ID) != "5" || string(replies[7].Result) != "null" || replies[7].Error != nil {
 		t.Fatalf("unexpected shutdown response: %+v", replies[7])
 	}
 	checkRPCError(t, replies[8], "6", -32600)
+}
+
+func TestServeVariableReferences(t *testing.T) {
+	const uri = "file:///references/main.mcl"
+	replies := serveReferenceSession(t,
+		openReferenceDocument(uri, 1, "$x = true\nif \"é😀\" == func($x str) { $x }(\"hello\") {}\nif $x {}\n"),
+		referenceQuery("inner-def", "definition", uri, 1, 27), // The '$' is part of the use.
+		referenceQuery("inner-type", "hover", uri, 1, 28),
+		referenceQuery("outer-def", "definition", uri, 2, 4),
+		referenceQuery("outer-type", "hover", uri, 2, 4),
+		referenceQuery("split-surrogate", "definition", uri, 1, 6),
+		referenceQuery("not-variable", "hover", uri, 1, 8),
+	)
+	checkReferenceLocation(t, replies["inner-def"], uri, sourceRange{Start: position{1, 18}, End: position{1, 19}})
+	checkReferenceHover(t, replies["inner-type"], "str")
+	checkReferenceLocation(t, replies["outer-def"], uri, sourceRange{Start: position{0, 1}, End: position{0, 2}})
+	checkReferenceHover(t, replies["outer-type"], "bool")
+	checkReferenceNull(t, replies["split-surrogate"])
+	checkReferenceNull(t, replies["not-variable"])
+}
+
+func TestServeVariableReferencesSnapshots(t *testing.T) {
+	const main = "file:///reference%20test/main.mcl"
+	const dep = "file:///reference%20test/dep.mcl"
+	replies := serveReferenceSession(t,
+		openReferenceDocument(main, 1, "import \"dep.mcl\" as dep\nif $dep.value == $dep.value {}\n"),
+		referenceQuery("not-open", "definition", main, 1, 8),
+		openReferenceDocument("file://remote.example/reference%20test/dep.mcl", 1, "$value = true\n"),
+		referenceQuery("remote-uri", "definition", main, 1, 8),
+		openReferenceDocument(dep, 2, "$value = true\n"),
+		referenceQuery("before-def", "definition", main, 1, 8),
+		referenceQuery("before-type", "hover", main, 1, 8),
+		changeReferenceDocument(dep, 1, "@"),
+		referenceQuery("stale-change", "hover", main, 1, 8),
+		changeReferenceDocument(dep, 3, "@"),
+		referenceQuery("broken-def", "definition", main, 1, 8),
+		referenceQuery("broken-type", "hover", main, 1, 8),
+		changeReferenceDocument(dep, 4, "# moved and changed type\n$value = \"hello\"\n"),
+		referenceQuery("repaired-def", "definition", main, 1, 8),
+		referenceQuery("repaired-type", "hover", main, 1, 8),
+		changeReferenceDocument(main, 2, "import \"dep.mcl\" as dep\nif $dep.value {}\n"),
+		referenceQuery("type-error-def", "definition", main, 1, 8),
+		referenceQuery("type-error-type", "hover", main, 1, 8),
+		fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":%q}}}`, dep),
+		referenceQuery("closed-def", "definition", main, 1, 8),
+	)
+	checkReferenceLocation(t, replies["before-def"], dep, sourceRange{Start: position{0, 1}, End: position{0, 6}})
+	checkReferenceHover(t, replies["before-type"], "bool")
+	checkReferenceHover(t, replies["stale-change"], "bool")
+	moved := sourceRange{Start: position{1, 1}, End: position{1, 6}}
+	checkReferenceLocation(t, replies["repaired-def"], dep, moved)
+	checkReferenceHover(t, replies["repaired-type"], "str")
+	checkReferenceLocation(t, replies["type-error-def"], dep, moved)
+	for _, id := range []string{"not-open", "remote-uri", "broken-def", "broken-type", "type-error-type", "closed-def"} {
+		checkReferenceNull(t, replies[id])
+	}
+}
+
+func openReferenceDocument(uri string, version int, text string) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":%q,"languageId":"mcl","version":%d,"text":%q}}}`, uri, version, text)
+}
+
+func changeReferenceDocument(uri string, version int, text string) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":%q,"version":%d},"contentChanges":[{"text":%q}]}}`, uri, version, text)
+}
+
+func referenceQuery(id, kind, uri string, line, character int) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":%q,"method":"textDocument/%s","params":{"textDocument":{"uri":%q},"position":{"line":%d,"character":%d}}}`, id, kind, uri, line, character)
+}
+
+func serveReferenceSession(t *testing.T, messages ...string) map[string]testReply {
+	t.Helper()
+	var in, out bytes.Buffer
+	const init = `{"jsonrpc":"2.0","id":"init","method":"initialize","params":{}}`
+	fmt.Fprintf(&in, "Content-Length: %d\r\n\r\n%s", len(init), init)
+	for _, body := range messages {
+		fmt.Fprintf(&in, "Content-Length: %d\r\n\r\n%s", len(body), body)
+	}
+	if err := Serve(context.Background(), &in, &out); err != nil {
+		t.Fatal(err)
+	}
+	replies := make(map[string]testReply)
+	for _, reply := range testReplies(t, &out) {
+		if len(reply.ID) == 0 { // Syntax diagnostics are tested separately.
+			continue
+		}
+		var id string
+		if err := json.Unmarshal(reply.ID, &id); err != nil {
+			t.Fatalf("unexpected id %s: %v", reply.ID, err)
+		}
+		replies[id] = reply
+	}
+	return replies
+}
+
+func checkReferenceLocation(t *testing.T, reply testReply, uri string, span sourceRange) {
+	t.Helper()
+	var got location
+	if err := json.Unmarshal(reply.Result, &got); err != nil || reply.Error != nil || got != (location{URI: uri, Range: span}) {
+		t.Errorf("definition %s: want %s %+v, got %s (RPC error: %+v)", reply.ID, uri, span, reply.Result, reply.Error)
+	}
+}
+
+func checkReferenceHover(t *testing.T, reply testReply, want string) {
+	t.Helper()
+	var got hover
+	if err := json.Unmarshal(reply.Result, &got); err != nil || reply.Error != nil || got.Contents.Value != want {
+		t.Errorf("hover %s: want %q, got %s (RPC error: %+v)", reply.ID, want, reply.Result, reply.Error)
+	}
+}
+
+func checkReferenceNull(t *testing.T, reply testReply) {
+	t.Helper()
+	if string(reply.Result) != "null" || reply.Error != nil {
+		t.Errorf("request %s: want null, got %s (RPC error: %+v)", reply.ID, reply.Result, reply.Error)
+	}
 }
 
 func TestServeRejectsMalformedMessages(t *testing.T) {
