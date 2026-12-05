@@ -509,7 +509,7 @@ func serveWorkspaceTrace(t *testing.T) (send func(*testing.T, string), receive f
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		err := Serve(ctx, "", server, server)
+		err := Serve(ctx, "", server, server, nil)
 		_ = server.Close()
 		done <- err
 	}()

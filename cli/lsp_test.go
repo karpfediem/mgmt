@@ -37,6 +37,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"os/exec"
@@ -53,16 +54,18 @@ import (
 )
 
 func TestLSPCLI(t *testing.T) {
+	const debugEnv = "MGMT_LSP_DEBUG"
 	const child = "mgmt-lsp-cli-test"
 	if args := flag.Args(); len(args) > 0 && args[0] == child {
+		cliUtil.LogSetup(false)
 		err := cli.CLI(t.Context(), &cliUtil.Data{
 			Program: "mgmt", Version: "test", Copying: "GPL", Args: args,
-			Flags: cliUtil.Flags{Logf: func(format string, values ...interface{}) {
-				fmt.Fprintf(os.Stderr, format+"\n", values...)
-			}},
+			Flags: cliUtil.Flags{Logf: log.Printf},
 		})
 		os.Exit(util.ExitCode(err))
 	}
+
+	t.Setenv(debugEnv, "")
 
 	run := func(t *testing.T, status int, stdin, envRoots string, args ...string) (string, string) {
 		t.Helper()
@@ -89,12 +92,98 @@ func TestLSPCLI(t *testing.T) {
 		return string(stdout), stderr.String()
 	}
 
-	t.Run("default stdio", func(t *testing.T) {
-		const request = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`
-		frame := fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(request), request)
-		stdout, stderr := run(t, 0, frame, "")
-		if stderr != "" || !strings.HasPrefix(stdout, "Content-Length: ") || !strings.Contains(stdout, `"positionEncoding":"utf-16"`) {
-			t.Fatalf("want framed initialization response: stdout %q, stderr %q", stdout, stderr)
+	t.Run("stdio logging", func(t *testing.T) {
+		const (
+			initializeID = "private-initialize-id"
+			unknownID    = "private-unknown-id"
+			shutdownID   = "private-shutdown-id"
+			uriMarker    = "private-document-uri"
+			documentURI  = "untitled:" + uriMarker
+			bufferMarker = "private_buffer_text"
+			paramsMarker = "private-params-value"
+			methodMarker = "experimental/private-method"
+		)
+		var stdin strings.Builder
+		for _, body := range []string{
+			`{"jsonrpc":"2.0","id":"` + initializeID + `","method":"initialize","params":{"initializationOptions":{"secret":"` + paramsMarker + `"}}}`,
+			`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"` + documentURI + `","version":1,"text":"$` + bufferMarker + ` = true\n@"}}}`,
+			`{"jsonrpc":"2.0","id":"` + unknownID + `","method":"` + methodMarker + `\nforged log entry","params":{"secret":"` + paramsMarker + `"}}`,
+			`{"jsonrpc":"2.0","id":"` + shutdownID + `","method":"shutdown"}`,
+			`{"jsonrpc":"2.0","method":"exit"}`,
+		} {
+			fmt.Fprintf(&stdin, "Content-Length: %d\r\n\r\n%s", len(body), body)
+		}
+
+		for _, tc := range []struct {
+			name, env string
+			args      []string
+			debug     bool
+		}{
+			{name: "default"},
+			{name: "flag", args: []string{"--debug"}, debug: true},
+			{name: "environment", env: "true", debug: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(debugEnv, tc.env)
+				stdout, stderr := run(t, 0, stdin.String(), "", tc.args...)
+				replies := readLSPCLIMessages(t, stdout)
+				if len(replies) != 4 {
+					t.Fatalf("want initialize, diagnostics, method error, and shutdown: stdout %q", stdout)
+				}
+				var initialized struct {
+					Capabilities struct{ PositionEncoding string }
+				}
+				if err := json.Unmarshal(replies[0].Result, &initialized); err != nil ||
+					replies[0].ID != initializeID || replies[0].Error != nil || initialized.Capabilities.PositionEncoding != "utf-16" {
+					t.Fatalf("wrong initialize response: %v, stdout %q", err, stdout)
+				}
+				var published struct {
+					URI         string
+					Diagnostics []struct{ Message string }
+				}
+				if err := json.Unmarshal(replies[1].Params, &published); err != nil ||
+					replies[1].Method != "textDocument/publishDiagnostics" || published.URI != documentURI ||
+					len(published.Diagnostics) != 1 || published.Diagnostics[0].Message == "" {
+					t.Fatalf("wrong diagnostic notification: %v, stdout %q", err, stdout)
+				}
+				if reply := replies[2]; reply.ID != unknownID || reply.Error == nil || reply.Error.Code != -32601 {
+					t.Fatalf("want method-not-found response: stdout %q", stdout)
+				}
+				if reply := replies[3]; reply.ID != shutdownID || reply.Error != nil || string(reply.Result) != "null" {
+					t.Fatalf("want successful shutdown after protocol error: stdout %q", stdout)
+				}
+				for _, secret := range []string{bufferMarker, paramsMarker, methodMarker, "forged log entry", "lsp: "} {
+					if strings.Contains(stdout, secret) {
+						t.Errorf("stdout contains non-protocol data %q: %q", secret, stdout)
+					}
+				}
+				if !tc.debug {
+					if stderr != "" {
+						t.Errorf("default stdio emitted stderr: %q", stderr)
+					}
+					return
+				}
+				for _, event := range []string{
+					"lsp: session started",
+					"lsp: request initialize",
+					"lsp: notification textDocument/didOpen",
+					"lsp: protocol error -32601",
+					"lsp: session stopped",
+				} {
+					if !strings.Contains(stderr, event+"\n") {
+						t.Errorf("missing event %q in stderr: %q", event, stderr)
+					}
+				}
+				// IDs and diagnostic URIs belong in their protocol fields, not logs.
+				for _, secret := range []string{
+					initializeID, unknownID, shutdownID, uriMarker, bufferMarker, paramsMarker,
+					methodMarker, "forged log entry", published.Diagnostics[0].Message,
+				} {
+					if strings.Contains(stderr, secret) {
+						t.Errorf("stderr contains private protocol data %q: %q", secret, stderr)
+					}
+				}
+			})
 		}
 	})
 
@@ -111,14 +200,16 @@ func TestLSPCLI(t *testing.T) {
 		}
 	})
 	t.Run("unsaved UTF-16 completion", func(t *testing.T) {
-		stdout, stderr := run(t, 0, `file "é😀" { state => "exists", }`, "", "complete", "--uri="+uri, "--line", "0", "--character", "16")
+		t.Setenv(debugEnv, "true")
+		stdout, stderr := run(t, 0, `file "é😀" { state => "exists", }`, "", "--debug", "complete", "--uri="+uri, "--line", "0", "--character", "16")
 		if stderr != "" {
 			t.Fatalf("completion emitted stderr: %s", stderr)
 		}
 		checkLSPCLISuggestion(t, stdout, "state", "property", "state")
 	})
 	t.Run("editor diagnostic formats and status", func(t *testing.T) {
-		stdout, stderr := run(t, 1, "", "", "validate", "--format", "json", entry)
+		t.Setenv(debugEnv, "true")
+		stdout, stderr := run(t, 1, "", "", "--debug", "validate", "--format", "json", entry)
 		if stderr != "" {
 			t.Fatalf("diagnostic status emitted stderr: %s", stderr)
 		}
@@ -135,7 +226,7 @@ func TestLSPCLI(t *testing.T) {
 		if d.Severity != 1 || d.Source != "mgmt" || !strings.Contains(d.Message, "$not_defined") || d.Range.Start.Line != 1 || d.Range.End.Character <= d.Range.Start.Character {
 			t.Fatalf("wrong compiler diagnostic: %+v", d)
 		}
-		stdout, stderr = run(t, 1, "", "", "validate", "--root-path=", "--", entry)
+		stdout, stderr = run(t, 1, "", "", "--debug", "validate", "--root-path=", "--", entry)
 		wantText := fmt.Sprintf("%d:%d-%d:%d\terror\tmgmt\t%s\n", d.Range.Start.Line+1, d.Range.Start.Character+1, d.Range.End.Line+1, d.Range.End.Character+1, d.Message)
 		if stdout != wantText || stderr != "" {
 			t.Fatalf("want text diagnostic %q and no stderr: stdout %q, stderr %q", wantText, stdout, stderr)
@@ -197,6 +288,35 @@ func TestLSPCLI(t *testing.T) {
 	})
 }
 
+type lspCLIMessage struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      string
+	Result  json.RawMessage
+	Method  string
+	Params  json.RawMessage
+	Error   *struct{ Code int }
+}
+
+func readLSPCLIMessages(t *testing.T, stdout string) []lspCLIMessage {
+	t.Helper()
+	var replies []lspCLIMessage
+	for stdout != "" {
+		header, body, found := strings.Cut(stdout, "\r\n\r\n")
+		length, ok := strings.CutPrefix(header, "Content-Length: ")
+		n, err := strconv.Atoi(length)
+		if !found || !ok || err != nil || n <= 0 || n > len(body) {
+			t.Fatalf("invalid LSP frame: %q", stdout)
+		}
+		var reply lspCLIMessage
+		if err := json.Unmarshal([]byte(body[:n]), &reply); err != nil || reply.JSONRPC != "2.0" {
+			t.Fatalf("invalid JSON-RPC message: %v, body %q", err, body[:n])
+		}
+		replies = append(replies, reply)
+		stdout = body[n:]
+	}
+	return replies
+}
+
 func writeLSPCLIFile(t *testing.T, path, text string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -209,6 +329,7 @@ func writeLSPCLIFile(t *testing.T, path, text string) {
 
 func checkLSPCLISuggestion(t *testing.T, stdout, label, kind, replacement string) {
 	t.Helper()
+	found := false
 	for _, line := range strings.Split(strings.TrimSuffix(stdout, "\n"), "\n") {
 		fields := strings.Split(line, "\t")
 		if len(fields) != 4 {
@@ -222,8 +343,10 @@ func checkLSPCLISuggestion(t *testing.T, stdout, label, kind, replacement string
 			fields[i] = string(data)
 		}
 		if fields[0] == label && fields[1] == kind && fields[3] == replacement {
-			return
+			found = true
 		}
 	}
-	t.Fatalf("no completion for %q (%s) with replacement %q in %q", label, kind, replacement, stdout)
+	if !found {
+		t.Fatalf("no completion for %q (%s) with replacement %q in %q", label, kind, replacement, stdout)
+	}
 }

@@ -103,8 +103,8 @@ func (obj *GAPI) Formatter() *format.Formatter {
 
 // ServeLSP runs the mcl language server on the given streams. The CLI calls
 // this through the lang frontend registry to avoid importing the parser.
-func (obj *GAPI) ServeLSP(ctx context.Context, version string, in io.Reader, out io.Writer) error {
-	return lsp.Serve(ctx, version, in, out)
+func (obj *GAPI) ServeLSP(ctx context.Context, version string, in io.Reader, out io.Writer, logf func(string, ...interface{})) error {
+	return lsp.Serve(ctx, version, in, out, logf)
 }
 
 // CompleteLSP provides one-shot stdin completion through the lang frontend.

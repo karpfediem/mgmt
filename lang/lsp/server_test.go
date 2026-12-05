@@ -66,7 +66,7 @@ func TestServeLifecycle(t *testing.T) {
 		fmt.Fprintf(&in, "Content-Length: %d\r\n\r\n%s", len(body), body)
 	}
 	in.WriteString("unread after exit")
-	if err := Serve(context.Background(), "test-build", &in, &out); err != nil {
+	if err := Serve(context.Background(), "test-build", &in, &out, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -423,7 +423,7 @@ func serveReferenceSessionWithParams(t *testing.T, params string, messages ...st
 	for _, body := range messages {
 		fmt.Fprintf(&in, "Content-Length: %d\r\n\r\n%s", len(body), body)
 	}
-	if err := Serve(context.Background(), "", &in, &out); err != nil {
+	if err := Serve(context.Background(), "", &in, &out, nil); err != nil {
 		t.Fatal(err)
 	}
 	replies := make(map[string]testReply)
@@ -486,7 +486,7 @@ func TestServeRejectsMalformedMessages(t *testing.T) {
 	} {
 		fmt.Fprintf(&in, "content-length: %d\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n%s", len(body), body)
 	}
-	if err := Serve(context.Background(), "", &in, &out); err != nil {
+	if err := Serve(context.Background(), "", &in, &out, nil); err != nil {
 		t.Fatal(err)
 	}
 	replies := testReplies(t, &out)
@@ -661,7 +661,7 @@ func TestServeExternalModuleWatchesNegotiation(t *testing.T) {
 			} {
 				fmt.Fprintf(&in, "Content-Length: %d\r\n\r\n%s", len(body), body)
 			}
-			if err := Serve(t.Context(), "", &in, &out); err != nil {
+			if err := Serve(t.Context(), "", &in, &out, nil); err != nil {
 				t.Fatal(err)
 			}
 			replies := testReplies(t, &out)
@@ -773,7 +773,7 @@ func TestServeRejectsBrokenTransport(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var out bytes.Buffer
-			err := Serve(context.Background(), "", strings.NewReader(tt.input), &out)
+			err := Serve(context.Background(), "", strings.NewReader(tt.input), &out, nil)
 			if err == nil || !strings.Contains(err.Error(), tt.want) || (tt.trunc && !errors.Is(err, io.ErrUnexpectedEOF)) {
 				t.Fatalf("got %v, want %q (truncated: %t)", err, tt.want, tt.trunc)
 			}
@@ -788,7 +788,7 @@ func TestServeExitWithoutShutdown(t *testing.T) {
 	body := `{"jsonrpc":"2.0","method":"exit"}`
 	in := strings.NewReader(fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(body), body))
 	var out bytes.Buffer
-	if err := Serve(context.Background(), "", in, &out); err == nil || out.Len() != 0 {
+	if err := Serve(context.Background(), "", in, &out, nil); err == nil || out.Len() != 0 {
 		t.Fatalf("exit without shutdown should return an error without a response, got %v and %q", err, out.String())
 	}
 }

@@ -180,6 +180,7 @@ const (
 
 type server struct {
 	out                                        io.Writer
+	logf                                       func(string, ...interface{})
 	version                                    string
 	state                                      sessionState
 	documents                                  map[string]openDocument
@@ -202,11 +203,16 @@ type server struct {
 // messages to out, and returns nil on end of input or exit after shutdown. The
 // caller retains ownership of both streams. Cancellation is checked between
 // messages; the caller must unblock any pending I/O to interrupt it promptly.
-func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) error {
+// When logf is non-nil, it receives debug events, never protocol payloads.
+func Serve(ctx context.Context, version string, in io.Reader, out io.Writer, logf func(string, ...interface{})) error {
 	if version == "" {
 		version = buildVersion()
 	}
-	s := server{out: out, version: version, documents: make(map[string]openDocument)}
+	s := server{out: out, logf: logf, version: version, documents: make(map[string]openDocument)}
+	if logf != nil {
+		logf("lsp: session started")
+		defer logf("lsp: session stopped")
+	}
 	reader := bufio.NewReaderSize(in, maxHeaderBytes)
 	for ctx.Err() == nil {
 		body, err := readFrame(reader)
@@ -254,6 +260,7 @@ func (s *server) handle(ctx context.Context, body []byte) (bool, error) {
 		return false, s.request(ctx, *msg.Method, msg.ID, msg.Params)
 	}
 	if *msg.Method == "exit" {
+		s.logMethod("notification", "exit")
 		if s.state != shutDown {
 			return true, errors.New("LSP client exited without shutdown")
 		}
@@ -275,6 +282,14 @@ func validID(id json.RawMessage) bool {
 	return b == 'n' || b == '"' || b == '-' || b >= '0' && b <= '9'
 }
 
+// Log only after dispatch recognizes a method. Unknown methods and string
+// request IDs are arbitrary client text, just like document contents.
+func (s *server) logMethod(kind, method string) {
+	if s.logf != nil {
+		s.logf("lsp: %s %s", kind, method)
+	}
+}
+
 func (s *server) request(ctx context.Context, method string, id, params json.RawMessage) error {
 	if s.state == shutDown {
 		return s.fail(id, codeInvalidRequest, "Server has shut down")
@@ -284,6 +299,7 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 	}
 	switch method {
 	case "initialize":
+		s.logMethod("request", method)
 		if s.state != starting {
 			return s.fail(id, codeInvalidRequest, "Server already initialized")
 		}
@@ -329,6 +345,7 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 		return writeFrame(s.out, response{JSONRPC: jsonRPCVersion, ID: id, Result: result})
 
 	case "shutdown":
+		s.logMethod("request", method)
 		if len(params) != 0 && string(params) != "null" {
 			return s.fail(id, codeInvalidParams, "Invalid params")
 		}
@@ -336,24 +353,31 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 		return writeFrame(s.out, response{JSONRPC: jsonRPCVersion, ID: id, Result: json.RawMessage("null")})
 
 	case "textDocument/definition", "textDocument/hover", "textDocument/references":
+		s.logMethod("request", method)
 		return s.referenceRequest(ctx, method, id, params)
 
 	case "textDocument/documentSymbol":
+		s.logMethod("request", method)
 		return s.documentSymbolRequest(ctx, id, params)
 
 	case "textDocument/documentHighlight":
+		s.logMethod("request", method)
 		return s.documentHighlightRequest(ctx, id, params)
 
 	case "textDocument/semanticTokens/full", "textDocument/semanticTokens/range", "textDocument/semanticTokens/full/delta":
+		s.logMethod("request", method)
 		return s.semanticTokensRequest(method, id, params)
 
 	case "textDocument/completion":
+		s.logMethod("request", method)
 		return s.completionRequest(ctx, id, params)
 
 	case "textDocument/formatting":
+		s.logMethod("request", method)
 		return s.formattingRequest(ctx, id, params)
 
 	case "textDocument/prepareRename", "textDocument/rename":
+		s.logMethod("request", method)
 		return s.renameRequest(ctx, method, id, params)
 
 	default:
@@ -406,6 +430,9 @@ func (p initializeParams) workspaceRoots() []string {
 }
 
 func (s *server) fail(id json.RawMessage, code int, message string) error {
+	if s.logf != nil {
+		s.logf("lsp: protocol error %d", code)
+	}
 	return writeFrame(s.out, response{
 		JSONRPC: jsonRPCVersion,
 		ID:      id,
@@ -416,12 +443,15 @@ func (s *server) fail(id json.RawMessage, code int, message string) error {
 func (s *server) notify(ctx context.Context, method string, params json.RawMessage) error {
 	switch method {
 	case "initialized":
+		s.logMethod("notification", method)
 		return s.initializeWatchers()
 
 	case "workspace/didChangeConfiguration":
+		s.logMethod("notification", method)
 		return s.changeWorkspaceConfiguration(ctx, params)
 
 	case "textDocument/didOpen":
+		s.logMethod("notification", method)
 		var p struct {
 			TextDocument document `json:"textDocument"`
 		}
@@ -438,6 +468,7 @@ func (s *server) notify(ctx context.Context, method string, params json.RawMessa
 		return s.updateDocument(ctx, doc.URI, openDocument{path: inputPath(doc.URI), text: *doc.Text, version: *doc.Version})
 
 	case "textDocument/didChange":
+		s.logMethod("notification", method)
 		var p struct {
 			TextDocument   document         `json:"textDocument"`
 			ContentChanges []documentChange `json:"contentChanges"`
@@ -459,6 +490,7 @@ func (s *server) notify(ctx context.Context, method string, params json.RawMessa
 		return s.updateDocument(ctx, doc.URI, prev)
 
 	case "textDocument/didClose":
+		s.logMethod("notification", method)
 		var p struct {
 			TextDocument document `json:"textDocument"`
 		}
@@ -481,6 +513,7 @@ func (s *server) notify(ctx context.Context, method string, params json.RawMessa
 		return s.refreshDiagnostics(ctx, "", map[string]struct{}{doc.path: {}})
 
 	case "textDocument/didSave":
+		s.logMethod("notification", method)
 		var p struct {
 			TextDocument document `json:"textDocument"`
 		}
@@ -493,6 +526,7 @@ func (s *server) notify(ctx context.Context, method string, params json.RawMessa
 		return nil
 
 	case "workspace/didChangeWatchedFiles":
+		s.logMethod("notification", method)
 		var p struct {
 			Changes []struct {
 				URI string `json:"uri"`
@@ -542,6 +576,9 @@ func (s *server) updateDocument(ctx context.Context, uri string, doc openDocumen
 func (s *server) publish(uri string, version *int32, diagnostics []diagnostic) error {
 	if s.out == nil {
 		return nil // One-shot validation reads the diagnostics without sending a notification.
+	}
+	if s.logf != nil {
+		s.logf("lsp: publishing %d diagnostics", len(diagnostics))
 	}
 	if diagnostics == nil {
 		diagnostics = []diagnostic{} // LSP requires an array, even when clearing.

@@ -43,6 +43,7 @@ import (
 // LSPArgs is the CLI parsing structure for the mcl language server and its
 // one-shot editor commands.
 type LSPArgs struct {
+	Debug    bool             `arg:"--debug" help:"log stdio server events (also enabled by MGMT_LSP_DEBUG=true)"`
 	Complete *lspCompleteArgs `arg:"subcommand:complete" help:"complete an unsaved document read from standard input"`
 	Validate *lspValidateArgs `arg:"subcommand:validate" help:"report editor diagnostics for an mcl file"`
 }
@@ -159,10 +160,14 @@ func (obj *LSPArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error) {
 		return true, err
 	}
 	server, ok := g.(interface {
-		ServeLSP(context.Context, string, io.Reader, io.Writer) error
+		ServeLSP(context.Context, string, io.Reader, io.Writer, func(string, ...interface{})) error
 	})
 	if !ok {
 		return true, fmt.Errorf("the lang frontend does not provide a language server")
 	}
-	return true, server.ServeLSP(ctx, data.Version, os.Stdin, os.Stdout)
+	var logf func(string, ...interface{})
+	if obj.Debug || data.Flags.Debug || os.Getenv("MGMT_LSP_DEBUG") == "true" {
+		logf = data.Flags.Logf
+	}
+	return true, server.ServeLSP(ctx, data.Version, os.Stdin, os.Stdout, logf)
 }

@@ -14,6 +14,14 @@ Configure your editor's Language Server Protocol (LSP) client to start
 and pass `lsp` as the only argument. The server communicates over standard
 input and output; no separate server executable is needed.
 
+To troubleshoot an editor session, start `mgmt lsp --debug`, or set
+`MGMT_LSP_DEBUG=true` in the environment of the editor that launches `mgmt`.
+The server uses mgmt's logger on **stderr** for recognized method names,
+diagnostic counts, and protocol error codes. It does not log document text,
+paths, or request payloads. Normal sessions are quiet. To capture a debug
+session in a file, redirect stderr only (`2>mgmt-lsp.log`); stdout is the
+editor's protocol stream.
+
 Run `mgmt lsp --help` to check whether your installed `mgmt` supports the
 command. While you edit, the server reports syntax errors and checks imports,
 name resolution and types against the compiler. For example, `include service("yes")`
