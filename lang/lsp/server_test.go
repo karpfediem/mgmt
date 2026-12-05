@@ -39,6 +39,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -81,6 +82,7 @@ func TestServeLifecycle(t *testing.T) {
 		Capabilities struct {
 			PositionEncoding   string `json:"positionEncoding"`
 			DefinitionProvider bool   `json:"definitionProvider"`
+			ReferencesProvider bool   `json:"referencesProvider"`
 			HoverProvider      bool   `json:"hoverProvider"`
 			TextDocumentSync   struct {
 				OpenClose bool `json:"openClose"`
@@ -93,7 +95,7 @@ func TestServeLifecycle(t *testing.T) {
 	}
 	if string(replies[1].ID) != `"setup"` || init.Capabilities.PositionEncoding != "utf-16" ||
 		!init.Capabilities.TextDocumentSync.OpenClose || init.Capabilities.TextDocumentSync.Change != 1 ||
-		!init.Capabilities.DefinitionProvider || !init.Capabilities.HoverProvider {
+		!init.Capabilities.DefinitionProvider || !init.Capabilities.ReferencesProvider || !init.Capabilities.HoverProvider {
 		t.Fatalf("unexpected initialize response: %+v", replies[1])
 	}
 
@@ -137,6 +139,73 @@ func TestServeVariableReferences(t *testing.T) {
 	checkReferenceNull(t, replies["not-variable"])
 }
 
+func TestServeFindReferences(t *testing.T) {
+	const uri = "file:///references/main.mcl"
+	const text = `$x = "outer"
+$unused = true
+if true == func($x str) { "🦊 ${x}" == $x }("inner") {}
+print ["🦊 ${x}", $x] {}
+`
+	parameter := []location{
+		referenceLocation(uri, 2, 17, 18), // Parameter declaration, without '$'.
+		referenceLocation(uri, 2, 32, 33), // Interpolation, after a surrogate pair.
+		referenceLocation(uri, 2, 39, 41), // Plain use includes '$'.
+	}
+	outer := []location{
+		referenceLocation(uri, 0, 1, 2),
+		referenceLocation(uri, 3, 13, 14),
+		referenceLocation(uri, 3, 18, 20),
+	}
+	cases := []struct {
+		id      string
+		cursor  position
+		include bool
+		want    []location
+	}{
+		{"parameter-declaration", position{2, 17}, true, parameter},
+		{"parameter-interpolation", position{2, 32}, true, parameter},
+		{"parameter-plain", position{2, 39}, true, parameter},
+		{"parameter-no-declaration", position{2, 39}, false, parameter[1:]},
+		{"outer-declaration", position{0, 1}, true, outer},
+		{"outer-interpolation", position{3, 13}, true, outer},
+		{"outer-plain", position{3, 19}, true, outer},
+		{"outer-no-declaration", position{0, 1}, false, outer[1:]},
+		{"unused", position{1, 1}, true, []location{referenceLocation(uri, 1, 1, 7)}},
+		{"unused-no-declaration", position{1, 1}, false, nil},
+		{"split-surrogate", position{2, 28}, true, nil},
+		{"interpolation-delimiter", position{2, 31}, true, nil},
+	}
+	messages := []string{openReferenceDocument(uri, 1, text)}
+	for _, tc := range cases {
+		messages = append(messages, findReferenceQuery(tc.id, uri, tc.cursor, tc.include))
+	}
+	replies := serveReferenceSession(t, messages...)
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			checkReferenceLocations(t, replies[tc.id], tc.want...)
+		})
+	}
+}
+
+func TestServeFindReferencesRequiresContext(t *testing.T) {
+	const uri = "file:///references/main.mcl"
+	cases := []struct{ id, context string }{
+		{"missing-context", ""},
+		{"null-context", `,"context":null`},
+		{"missing-flag", `,"context":{}`},
+		{"null-flag", `,"context":{"includeDeclaration":null}`},
+		{"non-boolean-flag", `,"context":{"includeDeclaration":"false"}`},
+	}
+	messages := []string{openReferenceDocument(uri, 1, "$value = true\n")}
+	for _, tc := range cases {
+		messages = append(messages, fmt.Sprintf(`{"jsonrpc":"2.0","id":%q,"method":"textDocument/references","params":{"textDocument":{"uri":%q},"position":{"line":0,"character":1}%s}}`, tc.id, uri, tc.context))
+	}
+	replies := serveReferenceSession(t, messages...)
+	for _, tc := range cases {
+		checkRPCError(t, replies[tc.id], strconv.Quote(tc.id), -32602)
+	}
+}
+
 func TestServeVariableReferencesSnapshots(t *testing.T) {
 	const main = "file:///reference%20test/main.mcl"
 	const dep = "file:///reference%20test/dep.mcl"
@@ -148,6 +217,7 @@ func TestServeVariableReferencesSnapshots(t *testing.T) {
 		openReferenceDocument(dep, 2, "$value = true\n"),
 		referenceQuery("before-def", "definition", main, 1, 8),
 		referenceQuery("before-type", "hover", main, 1, 8),
+		findReferenceQuery("before-references", main, position{1, 8}, true),
 		changeReferenceDocument(dep, 1, "@"),
 		referenceQuery("stale-change", "hover", main, 1, 8),
 		changeReferenceDocument(dep, 3, "@"),
@@ -159,8 +229,10 @@ func TestServeVariableReferencesSnapshots(t *testing.T) {
 		changeReferenceDocument(main, 2, "import \"dep.mcl\" as dep\nif $dep.value {}\n"),
 		referenceQuery("type-error-def", "definition", main, 1, 8),
 		referenceQuery("type-error-type", "hover", main, 1, 8),
+		findReferenceQuery("type-error-references", main, position{1, 8}, true),
 		fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":%q}}}`, dep),
 		referenceQuery("closed-def", "definition", main, 1, 8),
+		findReferenceQuery("closed-references", main, position{1, 8}, true),
 	)
 	checkReferenceLocation(t, replies["before-def"], dep, sourceRange{Start: position{0, 1}, End: position{0, 6}})
 	checkReferenceHover(t, replies["before-type"], "bool")
@@ -169,6 +241,11 @@ func TestServeVariableReferencesSnapshots(t *testing.T) {
 	checkReferenceLocation(t, replies["repaired-def"], dep, moved)
 	checkReferenceHover(t, replies["repaired-type"], "str")
 	checkReferenceLocation(t, replies["type-error-def"], dep, moved)
+	checkReferenceLocations(t, replies["before-references"],
+		referenceLocation(dep, 0, 1, 6), referenceLocation(main, 1, 3, 13), referenceLocation(main, 1, 17, 27))
+	checkReferenceLocations(t, replies["type-error-references"],
+		referenceLocation(dep, 1, 1, 6), referenceLocation(main, 1, 3, 13))
+	checkReferenceLocations(t, replies["closed-references"])
 	for _, id := range []string{"not-open", "remote-uri", "broken-def", "broken-type", "type-error-type", "closed-def"} {
 		checkReferenceNull(t, replies[id])
 	}
@@ -233,6 +310,10 @@ func referenceQuery(id, kind, uri string, line, character int) string {
 	return fmt.Sprintf(`{"jsonrpc":"2.0","id":%q,"method":"textDocument/%s","params":{"textDocument":{"uri":%q},"position":{"line":%d,"character":%d}}}`, id, kind, uri, line, character)
 }
 
+func findReferenceQuery(id, uri string, cursor position, includeDeclaration bool) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":%q,"method":"textDocument/references","params":{"textDocument":{"uri":%q},"position":{"line":%d,"character":%d},"context":{"includeDeclaration":%t}}}`, id, uri, cursor.Line, cursor.Character, includeDeclaration)
+}
+
 func serveReferenceSession(t *testing.T, messages ...string) map[string]testReply {
 	t.Helper()
 	return serveReferenceSessionWithParams(t, `{}`, messages...)
@@ -268,6 +349,18 @@ func checkReferenceLocation(t *testing.T, reply testReply, uri string, span sour
 	var got location
 	if err := json.Unmarshal(reply.Result, &got); err != nil || reply.Error != nil || got != (location{URI: uri, Range: span}) {
 		t.Errorf("definition %s: want %s %+v, got %s (RPC error: %+v)", reply.ID, uri, span, reply.Result, reply.Error)
+	}
+}
+
+func referenceLocation(uri string, line, start, end int) location {
+	return location{URI: uri, Range: sourceRange{Start: position{line, start}, End: position{line, end}}}
+}
+
+func checkReferenceLocations(t *testing.T, reply testReply, want ...location) {
+	t.Helper()
+	var got []location
+	if err := json.Unmarshal(reply.Result, &got); err != nil || reply.Error != nil || !slices.Equal(got, want) {
+		t.Errorf("references %s: want %+v, got %s (RPC error: %+v)", reply.ID, want, reply.Result, reply.Error)
 	}
 }
 

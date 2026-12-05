@@ -32,10 +32,12 @@ package analysis
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -68,15 +70,22 @@ type Reference struct {
 	Type        string
 }
 
-// Result is the index of variable uses in a scoped source snapshot.
+// Result is the index of variable declarations and uses in a scoped source
+// snapshot.
 type Result struct {
-	uses    map[string][]occurrence
-	sources map[string]*source
+	declarations map[Span]int // bare name span to token start
+	uses         map[string][]occurrence
+	sources      map[string]*source
 }
 
 type occurrence struct {
 	start, end int
 	reference  Reference
+}
+
+type declaration struct {
+	span       Span
+	tokenStart int // includes the leading '$' when present
 }
 
 // Lookup returns the variable use at a byte offset, if one was observed. Its
@@ -88,6 +97,53 @@ func (r *Result) Lookup(path string, byteOffset int) (Reference, bool) {
 		return Reference{}, false
 	}
 	return uses[i].reference, true
+}
+
+// References returns the written uses of the unique source declaration at a
+// byte offset, sorted by path and source position. The offset may be in a use
+// or in the declaration token (including its leading '$'). If requested, the
+// declaration's bare name is included. An offset without a unique source
+// declaration returns no spans.
+func (r *Result) References(path string, byteOffset int, includeDeclaration bool) []Span {
+	var target Span
+	if use, ok := r.Lookup(path, byteOffset); ok {
+		target = use.Declaration
+	} else {
+		path = filepath.Clean(path)
+		for span, start := range r.declarations {
+			if span.Path == path && start <= byteOffset && byteOffset < span.End {
+				target = span
+				break
+			}
+		}
+	}
+	if target.Path == "" {
+		return nil
+	}
+
+	var spans []Span
+	if includeDeclaration {
+		spans = append(spans, target)
+	}
+	for path, uses := range r.uses {
+		for _, use := range uses {
+			if use.reference.Declaration == target {
+				spans = append(spans, Span{Path: path, Start: use.start, End: use.end})
+			}
+		}
+	}
+	slices.SortFunc(spans, compareSpans)
+	return spans
+}
+
+func compareSpans(a, b Span) int {
+	if c := cmp.Compare(a.Path, b.Path); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.Start, b.Start); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.End, b.End)
 }
 
 // Source returns the original text at path in this source snapshot. Workspace
@@ -270,7 +326,7 @@ type bindingTrace struct {
 	sources      map[string]*source
 	uses         map[interfaces.Expr]Span
 	bindings     []binding
-	declarations map[interfaces.Expr]Span
+	declarations map[interfaces.Expr]declaration
 }
 
 func newBindingTrace(fs engine.Fs, sources map[string]*source) *bindingTrace {
@@ -278,7 +334,7 @@ func newBindingTrace(fs engine.Fs, sources map[string]*source) *bindingTrace {
 		fs:           fs,
 		sources:      sources,
 		uses:         make(map[interfaces.Expr]Span),
-		declarations: make(map[interfaces.Expr]Span),
+		declarations: make(map[interfaces.Expr]declaration),
 	}
 }
 
@@ -302,10 +358,11 @@ func (t *bindingTrace) bound(use, target interfaces.Expr) {
 }
 
 func (t *bindingTrace) declared(target interfaces.Expr, name string, location *interfaces.Textarea) {
-	file, path, start, ok := t.start(location)
-	if !ok || start == len(file.text) {
+	file, path, tokenStart, ok := t.start(location)
+	if !ok || tokenStart == len(file.text) {
 		return
 	}
+	start := tokenStart
 	if file.text[start] == '$' {
 		suffix := file.text[start+1:]
 		start = len(file.text) - len(strings.TrimLeft(suffix, " \t"))
@@ -315,11 +372,15 @@ func (t *bindingTrace) declared(target interfaces.Expr, name string, location *i
 		(end < len(file.text) && identifierByte(file.text[end])) {
 		return
 	}
-	span := Span{Path: path, Start: start, End: end}
-	if previous, exists := t.declarations[target]; exists && previous != span {
-		span = Span{}
+	decl := declaration{span: Span{Path: path, Start: start, End: end}, tokenStart: tokenStart}
+	if previous, exists := t.declarations[target]; exists {
+		if previous.span != decl.span {
+			decl = declaration{}
+		} else {
+			decl.tokenStart = min(decl.tokenStart, previous.tokenStart)
+		}
 	}
-	t.declarations[target] = span
+	t.declarations[target] = decl
 }
 
 func (t *bindingTrace) start(location *interfaces.Textarea) (*source, string, int, bool) {
@@ -344,7 +405,7 @@ func (t *bindingTrace) result(solution *unification.InvariantSolution) *Result {
 	groups := make(map[Span]Reference)
 	for _, binding := range t.bindings {
 		span := t.uses[binding.use]
-		declaration := t.declarations[binding.target]
+		declaration := t.declarations[binding.target].span
 		if existing, seen := groups[span]; seen && existing.Declaration != declaration {
 			declaration = Span{}
 		}
@@ -379,7 +440,21 @@ func (t *bindingTrace) result(solution *unification.InvariantSolution) *Result {
 		}
 	}
 
-	result := &Result{uses: make(map[string][]occurrence), sources: t.sources}
+	result := &Result{
+		declarations: make(map[Span]int),
+		uses:         make(map[string][]occurrence),
+		sources:      t.sources,
+	}
+	for _, decl := range t.declarations {
+		if decl.span.Path == "" {
+			continue
+		}
+		// Copies of one written declaration share the same name span. Keep
+		// the earliest token start when some copies locate only the name.
+		if start, exists := result.declarations[decl.span]; !exists || decl.tokenStart < start {
+			result.declarations[decl.span] = decl.tokenStart
+		}
+	}
 	for span, ref := range groups {
 		result.uses[span.Path] = append(result.uses[span.Path], occurrence{span.Start, span.End, ref})
 	}

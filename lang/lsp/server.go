@@ -79,6 +79,7 @@ type capabilities struct {
 	TextDocumentSync   syncOptions `json:"textDocumentSync"`
 	DefinitionProvider bool        `json:"definitionProvider"`
 	HoverProvider      bool        `json:"hoverProvider"`
+	ReferencesProvider bool        `json:"referencesProvider"`
 }
 
 type document struct {
@@ -207,6 +208,7 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 				TextDocumentSync:   syncOptions{OpenClose: true, Change: 1}, // Full sync.
 				DefinitionProvider: true,
 				HoverProvider:      true,
+				ReferencesProvider: true,
 			},
 		}
 		s.project = project
@@ -220,7 +222,7 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 		s.state = shutDown
 		return writeFrame(s.out, response{JSONRPC: jsonRPCVersion, ID: id, Result: json.RawMessage("null")})
 
-	case "textDocument/definition", "textDocument/hover":
+	case "textDocument/definition", "textDocument/hover", "textDocument/references":
 		return s.referenceRequest(ctx, method, id, params)
 
 	default:

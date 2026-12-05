@@ -131,21 +131,36 @@ func (s *server) referenceRequest(ctx context.Context, method string, id, params
 			Line      *int `json:"line"`
 			Character *int `json:"character"`
 		} `json:"position"`
+		Context json.RawMessage `json:"context"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil || p.TextDocument.URI == "" ||
 		p.Position.Line == nil || p.Position.Character == nil || *p.Position.Line < 0 || *p.Position.Character < 0 {
 		return s.fail(id, codeInvalidParams, "Invalid params")
 	}
-	result := s.reference(ctx, method, p.TextDocument.URI, position{*p.Position.Line, *p.Position.Character})
+	var includeDeclaration bool
+	if method == "textDocument/references" {
+		var referenceContext struct {
+			IncludeDeclaration *bool `json:"includeDeclaration"`
+		}
+		if err := json.Unmarshal(p.Context, &referenceContext); err != nil || referenceContext.IncludeDeclaration == nil {
+			return s.fail(id, codeInvalidParams, "Invalid params")
+		}
+		includeDeclaration = *referenceContext.IncludeDeclaration
+	}
+	result := s.reference(ctx, method, p.TextDocument.URI, position{*p.Position.Line, *p.Position.Character}, includeDeclaration)
 	if result == nil {
-		result = json.RawMessage("null")
+		if method == "textDocument/references" {
+			result = []location{}
+		} else {
+			result = json.RawMessage("null")
+		}
 	}
 	return writeFrame(s.out, response{JSONRPC: jsonRPCVersion, ID: id, Result: result})
 }
 
-func (s *server) reference(ctx context.Context, method, uri string, pos position) any {
+func (s *server) reference(ctx context.Context, method, uri string, pos position, includeDeclaration bool) any {
 	if s.project != nil {
-		return s.projectReference(ctx, method, uri, pos)
+		return s.projectReference(ctx, method, uri, pos, includeDeclaration)
 	}
 	doc := s.documents[uri]
 	if doc.path == "" {
@@ -161,15 +176,15 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 	}
 	result, analyzed := snapshot.results[doc.path]
 	if !analyzed {
-		// A type-check error can still leave valid declaration locations.
+		// A type-check error can still leave valid variable bindings.
 		// A parse or scope error leaves no result for this snapshot.
 		result, _ = analysis.Analyze(ctx, doc.path, snapshot.files)
 		snapshot.results[doc.path] = result
 	}
-	return s.referenceAt(result, snapshot, method, doc.path, offset)
+	return s.referenceAt(result, snapshot, method, doc.path, offset, includeDeclaration)
 }
 
-func (s *server) projectReference(ctx context.Context, method, uri string, pos position) any {
+func (s *server) projectReference(ctx context.Context, method, uri string, pos position, includeDeclaration bool) any {
 	filename := documentPath(uri)
 	if !s.project.contains(filename) {
 		return nil
@@ -201,12 +216,16 @@ func (s *server) projectReference(ctx context.Context, method, uri string, pos p
 	if !ok {
 		return nil
 	}
-	return s.referenceAt(result, snapshot, method, filename, offset)
+	return s.referenceAt(result, snapshot, method, filename, offset, includeDeclaration)
 }
 
-func (s *server) referenceAt(result *analysis.Result, snapshot *referenceSnapshot, method, filename string, offset int) any {
+func (s *server) referenceAt(result *analysis.Result, snapshot *referenceSnapshot, method, filename string, offset int, includeDeclaration bool) any {
 	if result == nil {
 		return nil
+	}
+	if method == "textDocument/references" {
+		spans := result.References(filename, offset, includeDeclaration)
+		return s.referenceLocations(result, snapshot, spans)
 	}
 	ref, found := result.Lookup(filename, offset)
 	if !found {
@@ -219,26 +238,57 @@ func (s *server) referenceAt(result *analysis.Result, snapshot *referenceSnapsho
 		return hover{Contents: markupContent{Kind: "plaintext", Value: ref.Type}}
 	}
 	span := ref.Declaration
-	targetURI := snapshot.uris[span.Path]
-	if s.project != nil {
-		if !s.project.contains(span.Path) {
-			return nil
+	uri, text := s.referenceSource(result, snapshot, span.Path)
+	if uri == "" {
+		return nil
+	}
+	return locationAt(uri, text, span, 0, position{})
+}
+
+func (s *server) referenceLocations(result *analysis.Result, snapshot *referenceSnapshot, spans []analysis.Span) []location {
+	locations := make([]location, 0, len(spans))
+	var filename, uri, text string
+	var previous int
+	var pos position
+	// Spans are ordered by path and offset, so scan each source only forward.
+	for _, span := range spans {
+		if span.Path != filename {
+			filename = span.Path
+			uri, text = s.referenceSource(result, snapshot, filename)
+			previous, pos = 0, position{}
 		}
-		targetURI = (&url.URL{Scheme: "file", Path: span.Path}).String()
+		if uri == "" {
+			continue
+		}
+		loc := locationAt(uri, text, span, previous, pos)
+		locations = append(locations, loc)
+		previous, pos = span.Start, loc.Range.Start
 	}
-	if targetURI == "" {
-		return nil
+	return locations
+}
+
+func (s *server) referenceSource(result *analysis.Result, snapshot *referenceSnapshot, filename string) (string, string) {
+	uri := snapshot.uris[filename]
+	if s.project != nil {
+		if !s.project.contains(filename) {
+			return "", ""
+		}
+		uri = (&url.URL{Scheme: "file", Path: filename}).String()
 	}
-	text, found := result.Source(span.Path)
+	if uri == "" {
+		return "", ""
+	}
+	text, found := result.Source(filename)
 	if !found {
-		return nil
+		return "", ""
 	}
-	start := positionAt(text, span.Start)
-	end := start
-	for _, r := range text[span.Start:span.End] { // The identifier is on one line.
-		end.Character += utf16Width(r)
-	}
-	return location{URI: targetURI, Range: sourceRange{Start: start, End: end}}
+	return uri, text
+}
+
+func locationAt(uri, text string, span analysis.Span, previous int, pos position) location {
+	start := advancePosition(text, previous, span.Start, pos)
+	end := advancePosition(text, span.Start, span.End, start)
+	return location{URI: uri, Range: sourceRange{Start: start, End: end}}
 }
 
 // offsetAt converts an LSP position to a byte offset. A position past the
@@ -268,13 +318,13 @@ func offsetAt(text string, pos position) (int, bool) {
 	return len(text), true
 }
 
-// positionAt converts a byte offset at an identifier boundary to a position.
-func positionAt(text string, offset int) position {
-	var pos position
-	for i, r := range text[:offset] {
+// advancePosition converts the bytes between two identifier boundaries to
+// UTF-16 positions without rescanning the prefix.
+func advancePosition(text string, from, to int, pos position) position {
+	for i, r := range text[from:to] {
 		switch r {
 		case '\n':
-			if i > 0 && text[i-1] == '\r' { // Already counted at CR.
+			if from+i > 0 && text[from+i-1] == '\r' { // Already counted at CR.
 				continue
 			}
 			fallthrough

@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -57,6 +58,36 @@ func checkReference(t *testing.T, result *analysis.Result, path string, offset i
 	}
 }
 
+func checkReferences(t *testing.T, result *analysis.Result, path string, offset int, includeDeclaration bool, want ...analysis.Span) {
+	t.Helper()
+	got := result.References(path, offset, includeDeclaration)
+	if !slices.Equal(got, want) {
+		t.Errorf("References(%q, %d, %t) = %v; want %v", path, offset, includeDeclaration, got, want)
+	}
+}
+
+func TestReferencesUnusedDeclaration(t *testing.T) {
+	text := "$ \tunused = \"never read\"\nfunc ignore($argument str) { \"constant\" }"
+	result, err := analysis.Analyze(context.Background(), entry, map[string]string{entry: text})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"unused", "argument"} {
+		start := strings.Index(text, name)
+		decl := analysis.Span{Path: entry, Start: start, End: start + len(name)}
+		tokenStart := strings.LastIndex(text[:start], "$")
+		for cursor := tokenStart; cursor < decl.End; cursor++ {
+			checkReferences(t, result, entry, cursor, false)
+			checkReferences(t, result, entry, cursor, true, decl)
+			if got, ok := result.Lookup(entry, cursor); ok {
+				t.Errorf("Lookup on declaration at %d = %+v; want no use", cursor, got)
+			}
+		}
+		checkReferences(t, result, entry, decl.End, true)
+	}
+}
+
 func TestAnalyzeShadowing(t *testing.T) {
 	text := `$value = "outer"
 class child($value str) {
@@ -68,8 +99,20 @@ print $value {}`
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkReference(t, result, entry, strings.Index(text, "print $value")+len("print "), entry, strings.Index(text, "($value")+2, "value", "str")
-	checkReference(t, result, entry, strings.LastIndex(text, "$value"), entry, 1, "value", "str")
+
+	innerDecl := strings.Index(text, "($value") + 2
+	innerUse := strings.Index(text, "print $value") + len("print ")
+	outerUse := strings.LastIndex(text, "$value")
+	checkReference(t, result, entry, innerUse, entry, innerDecl, "value", "str")
+	checkReference(t, result, entry, outerUse, entry, 1, "value", "str")
+
+	checkReferences(t, result, entry, innerDecl, true,
+		analysis.Span{Path: entry, Start: innerDecl, End: innerDecl + len("value")},
+		analysis.Span{Path: entry, Start: innerUse, End: innerUse + len("$value")},
+	)
+	checkReferences(t, result, entry, outerUse, false,
+		analysis.Span{Path: entry, Start: outerUse, End: outerUse + len("$value")},
+	)
 }
 
 func TestAnalyzePolymorphicAndUnusedTypes(t *testing.T) {
@@ -93,10 +136,17 @@ print [fmt.printf("%v", $left), $right] {}
 			if err != nil {
 				t.Fatal(err)
 			}
-			checkReference(t, result, entry, strings.LastIndex(text, "$param"), entry, strings.Index(text, "$param")+1, "param", tc.paramType)
+			decl := strings.Index(text, "$param") + 1
+			use := strings.LastIndex(text, "$param")
+			checkReference(t, result, entry, use, entry, decl, "param", tc.paramType)
 			checkReference(t, result, entry, strings.LastIndex(text, "$left"), entry, strings.Index(text, "$left")+1, "left", tc.leftType)
 			checkReference(t, result, entry, strings.LastIndex(text, "$right"), entry, strings.Index(text, "$right")+1, "right", "str")
 			checkReference(t, result, entry, strings.LastIndex(text, "$unusedsource"), entry, strings.Index(text, "$unusedsource")+1, "unusedsource", "")
+
+			checkReferences(t, result, entry, use, true,
+				analysis.Span{Path: entry, Start: decl, End: decl + len("param")},
+				analysis.Span{Path: entry, Start: use, End: use + len("$param")},
+			)
 		})
 	}
 }
@@ -117,6 +167,13 @@ $value = $inner.leaf`
 	}
 	checkReference(t, result, root, strings.LastIndex(rootText, "value"), dep, strings.Index(depText, "$value")+1, "value", "str")
 	checkReference(t, result, dep, strings.LastIndex(depText, "leaf"), leaf, 1, "leaf", "str")
+
+	use := strings.Index(rootText, "$dep")
+	decl := strings.Index(depText, "$value") + 1
+	checkReferences(t, result, dep, decl-1, true,
+		analysis.Span{Path: root, Start: use, End: use + len("$dep . value")},
+		analysis.Span{Path: dep, Start: decl, End: decl + len("value")},
+	)
 
 	files[leaf] = "# unsaved edit\n$leaf = \"new text\""
 	revised, err := analysis.Analyze(context.Background(), root, files)
@@ -149,7 +206,11 @@ print "test" {
 	if err == nil || result == nil {
 		t.Fatalf("type error should preserve definitions: result=%v, error=%v", result, err)
 	}
-	checkReference(t, result, entry, strings.LastIndex(text, "$value"), entry, 1, "value", "")
+	use := strings.LastIndex(text, "$value")
+	checkReference(t, result, entry, use, entry, 1, "value", "")
+	checkReferences(t, result, entry, 0, false,
+		analysis.Span{Path: entry, Start: use, End: use + len("$value")},
+	)
 
 	files[entry] = strings.Replace(text, "42", `"fixed"`, 1)
 	result, err = analysis.Analyze(context.Background(), entry, files)
@@ -179,7 +240,13 @@ print ["é", $value] {}
 	last := strings.LastIndex(text, "${value}") + len("${")
 	checkReference(t, result, entry, first, entry, 1, "value", "str")
 	checkReference(t, result, entry, last, entry, 1, "value", "str")
-	checkReference(t, result, entry, strings.LastIndex(text, "$value"), entry, 1, "value", "str")
+	plain := strings.LastIndex(text, "$value")
+	checkReference(t, result, entry, plain, entry, 1, "value", "str")
+	checkReferences(t, result, entry, first, false,
+		analysis.Span{Path: entry, Start: first, End: first + len("value")},
+		analysis.Span{Path: entry, Start: last, End: last + len("value")},
+		analysis.Span{Path: entry, Start: plain, End: plain + len("$value")},
+	)
 	for _, off := range []int{strings.Index(text, `\${value}`) + len(`\${`), first - 1, first + len("value"), last + len("value")} {
 		if ref, ok := result.Lookup(entry, off); ok {
 			t.Errorf("offset %d is not inside a written variable: %+v", off, ref)

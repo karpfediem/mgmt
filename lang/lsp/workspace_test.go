@@ -250,6 +250,41 @@ func TestServeWorkspaceTrace(t *testing.T) {
 	send(t, `{"jsonrpc":"2.0","method":"exit"}`)
 }
 
+func TestServeWorkspaceFindReferences(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	dep, leaf := workspaceTestURI(f.dep), workspaceTestURI(f.leaf)
+	unrelated := workspaceTestURI(filepath.Join(filepath.Dir(f.main), "unrelated.mcl"))
+	send, receive := serveWorkspaceTrace(t)
+	send(t, f.initialize())
+	if reply := receive(t); string(reply.ID) != `"init"` || reply.Error != nil {
+		t.Fatalf("initialize: %+v", reply)
+	}
+	send(t, workspaceInitialized)
+	send(t, openReferenceDocument(unrelated, 1, "import \"sub/inner.mcl\" as inner\nif $inner.leaf {}\n"))
+	checkDiagnostics(t, receive(t), unrelated, "1")
+
+	query := func(id, uri string, cursor position, want ...location) {
+		t.Helper()
+		send(t, findReferenceQuery(id, uri, cursor, true))
+		checkReferenceLocations(t, receive(t), want...)
+	}
+	use := workspaceLocation(f.dep, 1, 9, 20)
+	query("disk", dep, position{1, 16}, use, workspaceLocation(f.leaf, 0, 1, 5))
+	query("outside-import-closure", unrelated, position{1, 13})
+
+	send(t, openReferenceDocument(leaf, 1, "# editor only\n$leaf = true\n"))
+	checkDiagnostics(t, receive(t), leaf, "1")
+	query("overlay-declaration", leaf, position{1, 1}, use, workspaceLocation(f.leaf, 1, 1, 5))
+
+	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":%q}}}`, leaf))
+	checkDiagnostics(t, receive(t), leaf, "")
+	query("closed", dep, position{1, 16}, use, workspaceLocation(f.leaf, 0, 1, 5))
+
+	// No notification follows this edit to a closed transitive dependency.
+	writeWorkspaceSource(t, f.leaf, "# changed on disk\n\n$leaf = true\n")
+	query("external-edit", dep, position{1, 16}, use, workspaceLocation(f.leaf, 2, 1, 5))
+}
+
 // Use a single live transport so the on-disk change occurs between requests
 // without a new server instance or a client-side file change notification.
 func serveWorkspaceTrace(t *testing.T) (send func(*testing.T, string), receive func(*testing.T) testReply) {
@@ -303,7 +338,7 @@ type workspaceAnswer struct {
 }
 
 func workspaceLocation(path string, line, start, end int) location {
-	return location{URI: workspaceTestURI(path), Range: sourceRange{Start: position{line, start}, End: position{line, end}}}
+	return referenceLocation(workspaceTestURI(path), line, start, end)
 }
 
 // Convert the oracle's byte offsets with the standard library, independently

@@ -17,10 +17,17 @@ input and output; no separate server executable is needed.
 Run `mgmt lsp --help` to check whether your installed `mgmt` supports the
 command. The server reports syntax diagnostics for open documents. On a
 variable used as a value, Go to Definition selects its declaration when
-available, and Hover shows its statically checked type when known. By
-default these features use only the current text of open `.mcl` files,
-including unsaved edits. Open any imported local `.mcl` files you want the
-server to analyze in this mode.
+available, and Hover shows its statically checked type when known. Find All
+References works from a variable's declaration or a use. It lists uses
+the compiler resolved to that binding, including uses in string
+interpolation, not other variables with the same name. The editor can
+request that the declaration be included. A class body that is never
+included is not scoped, so its uses are not reported.
+
+By default the server analyzes the queried file as the entrypoint, using
+only the current text of open `.mcl` files to resolve its imports. Opening
+another file that imports the queried file does not add that file's uses to
+the results. Configure an entrypoint to find uses across a project.
 
 To analyze a project with one entrypoint, configure your LSP client to send
 the project directory as `rootUri` and a clean, root-relative `.mcl` path as
@@ -33,9 +40,10 @@ the project directory as `rootUri` and a clean, root-relative `.mcl` path as
 }
 ```
 
-In this mode, Go to Definition and Hover use the configured entrypoint's
-context, including when you query a dependency. Open `.mcl` buffers inside
-the project override their saved copies. The server reads other needed
+In this mode, Go to Definition, Hover, and Find All References use the
+configured entrypoint and its imports, even when you query a dependency.
+Unrelated `.mcl` files are not searched. Open `.mcl` buffers inside the
+project override their saved copies. The server reads other needed
 `.mcl` files and compiler-requested `metadata.yaml` from inside the project
 directory, without following symlinks below it, so a definition can point
 to a file that isn't open. Each query recomputes project analysis using the
