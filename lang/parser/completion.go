@@ -451,38 +451,22 @@ func completionScopes(program interfaces.Stmt, stack, tail completionStack, curs
 			}
 		}
 	}
-	add := func(body interfaces.Node, args []*interfaces.Arg) {
-		if located, ok := body.(interfaces.PositionableNode); ok && cursor.in(located) {
-			key := completionPointOf(located)
-			frame := frames[key]
-			if prog, ok := body.(*ast.StmtProg); ok {
-				frame.Program = prog
+	if prog, ok := program.(*ast.StmtProg); ok {
+		frames[root] = CompletionScope{Program: prog}
+		for scope := range EditorScopes(prog) {
+			if !cursor.in(scope.Body) {
+				continue
 			}
-			if args != nil {
-				frame.Args = args
+			key := completionPointOf(scope.Body)
+			frame := frames[key]
+			if scope.Program != nil {
+				frame.Program = scope.Program
+			}
+			if scope.Args != nil {
+				frame.Args = scope.Args
 			}
 			frames[key] = frame
 		}
-	}
-	if prog, ok := program.(*ast.StmtProg); ok {
-		frames[root] = CompletionScope{Program: prog}
-		_ = prog.Apply(func(node interfaces.Node) error {
-			switch node := node.(type) {
-			case *ast.StmtProg:
-				if node != prog {
-					add(node, nil)
-				}
-			case *ast.StmtFor:
-				add(node.Body, completionLoopArgs(node.Index, node.Value))
-			case *ast.StmtForKV:
-				add(node.Body, completionLoopArgs(node.Key, node.Val))
-			case *ast.StmtClass:
-				add(node.Body, node.Args)
-			case *ast.ExprFunc:
-				add(node.Body, node.Args)
-			}
-			return nil
-		})
 	}
 	keys := make([]completionPoint, 0, len(frames))
 	for key := range frames {
@@ -500,6 +484,56 @@ func completionScopes(program interfaces.Stmt, stack, tail completionStack, curs
 	}
 	return out
 }
+
+// EditorScope describes a nested scope in the written AST. A scope whose
+// arguments come from a containing construct can appear twice, once for its
+// program and once for those arguments.
+type EditorScope struct {
+	CompletionScope
+	Body  interfaces.PositionableNode
+	Class *ast.StmtClass // owner of the arguments for class bodies
+}
+
+// EditorScopes visits nested lexical frames in a parsed program. It does not
+// include the file scope itself or incomplete frames from the parser stack.
+func EditorScopes(program *ast.StmtProg) func(func(EditorScope) bool) {
+	return func(yield func(EditorScope) bool) {
+		stop := errEditorScopeStop{}
+		add := func(body interfaces.Node, args []*interfaces.Arg, class *ast.StmtClass) error {
+			located, ok := body.(interfaces.PositionableNode)
+			if !ok || !located.IsSet() {
+				return nil
+			}
+			program, _ := body.(*ast.StmtProg)
+			scope := EditorScope{Body: located, Class: class, CompletionScope: CompletionScope{Program: program, Args: args}}
+			if !yield(scope) {
+				return stop
+			}
+			return nil
+		}
+		_ = program.Apply(func(node interfaces.Node) error {
+			switch node := node.(type) {
+			case *ast.StmtProg:
+				if node != program {
+					return add(node, nil, nil)
+				}
+			case *ast.StmtFor:
+				return add(node.Body, completionLoopArgs(node.Index, node.Value), nil)
+			case *ast.StmtForKV:
+				return add(node.Body, completionLoopArgs(node.Key, node.Val), nil)
+			case *ast.StmtClass:
+				return add(node.Body, node.Args, node)
+			case *ast.ExprFunc:
+				return add(node.Body, node.Args, nil)
+			}
+			return nil
+		})
+	}
+}
+
+type errEditorScopeStop struct{}
+
+func (errEditorScopeStop) Error() string { return "end of editor scope walk" }
 
 func completionLoopArgs(first, second string) []*interfaces.Arg {
 	return []*interfaces.Arg{{Name: first}, {Name: second}}

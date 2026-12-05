@@ -32,7 +32,7 @@ SHELL = bash
 .PHONY: rpmbuild mkdirs rpm srpm spec tar upload upload-sources upload-srpms upload-rpms upload-releases copr tag
 .PHONY: mkosi mkosi_fedora-latest mkosi_fedora-older mkosi_stream-latest mkosi_debian-stable mkosi_ubuntu-latest mkosi_archlinux
 .PHONY: release release_test releases_path release_binary_amd64 release_binary_arm64 release_fedora-latest release_fedora-older release_stream-latest release_debian-stable release_ubuntu-latest release_archlinux
-.PHONY: funcgen FORCE
+.PHONY: lang-syntax resources funcgen FORCE
 .SILENT: clean
 
 # a large amount of output from this `find`, can cause `make` to be much slower!
@@ -47,10 +47,15 @@ MISC_FILES := $(shell $(MISC_FILES_FIND))
 PO_FILES := $(shell $(PO_FILES_FIND))
 FILES_STAMP = build/.stamp
 
+DOCUMENTATION_CATALOG = lang/lsp/documentation_catalog.json
+CATALOG_STAMP = build/.documentation-catalog.stamp
+CATALOG_SOURCES := $(shell find lang/core lang/lsp/internal/gendocs \
+	-name '*.go' ! -name '*_test.go' ! -path 'lang/core/generated_funcs.go'; \
+	find engine engine/resources -maxdepth 1 -name '*.go' ! -name '*_test.go') lang/ast/structs.go
+
 SVERSION := $(or $(SVERSION),$(shell git describe --match '[0-9]*\.[0-9]*\.[0-9]*' --tags --dirty --always))
 VERSION := $(or $(VERSION),$(shell git describe --match '[0-9]*\.[0-9]*\.[0-9]*' --tags --abbrev=0))
 PROGRAM := $(shell echo $(notdir $(CURDIR)) | cut -f1 -d"-")
-PKGNAME := $(shell go list .)
 ifeq ($(VERSION),$(SVERSION))
 	RELEASE = 1
 else
@@ -101,13 +106,17 @@ ifneq ($(MGMT_NOLIBVIRTDLOPEN),true)
 	endif
 endif
 
-ifneq ($(GOTAGS),)
-	BUILD_FLAGS = -tags '$(GOTAGS)'
-endif
+comma := ,
+empty :=
+space := $(empty) $(empty)
+# Keep the tag flag usable both on the command line and in GOFLAGS, so the
+# catalog's go/packages subprocesses select the same backend tags.
+BUILD_FLAGS = $(if $(strip $(GOTAGS)),-tags=$(subst $(space),$(comma),$(strip $(GOTAGS))))
 GOOSARCHES ?= linux/amd64 linux/ppc64 linux/ppc64le linux/arm64 darwin/amd64
 
 GOHOSTOS = $(shell go env GOHOSTOS)
 GOHOSTARCH = $(shell go env GOHOSTARCH)
+GOHOST_ENV = env GOOS=$(GOHOSTOS) GOARCH=$(GOHOSTARCH)
 
 # The underscores separate the prefix name ("TOKEN") the distro ("BINARY",
 # "FEDORA-LATEST", etc...) and the arch ("AMD64"). The distro can have a dash.
@@ -240,8 +249,9 @@ gettext: ## pull latest translations out and merge them into the locales/ dir.
 generate:
 	go generate
 
-lang: ## generates the lexer/parser for the language frontend
-	@# recursively run make in child dir named lang
+lang: lang-syntax $(DOCUMENTATION_CATALOG) ## prepares the language frontend and its embedded documentation
+
+lang-syntax:
 	@$(MAKE) --quiet -C lang
 
 resources: ## builds the resources dependencies required for the engine backend
@@ -252,7 +262,7 @@ resources: ## builds the resources dependencies required for the engine backend
 $(PROGRAM): build/mgmt-${GOHOSTOS}-${GOHOSTARCH} ## build an mgmt binary for current host os/arch
 	cp -a $< $@
 
-$(PROGRAM).static: $(FILES_STAMP) $(GO_FILES) $(MCL_FILES) $(MISC_FILES) $(PO_FILES) go.mod go.sum
+$(PROGRAM).static: $(FILES_STAMP) $(DOCUMENTATION_CATALOG) $(GO_FILES) $(MCL_FILES) $(MISC_FILES) $(PO_FILES) go.mod go.sum
 	@echo "Building: $(PROGRAM).static, version: $(SVERSION)..."
 	go generate
 	go build $(TRIMPATH) -a -installsuffix cgo -tags netgo -ldflags '-extldflags "-static" -X main.program=$(PROGRAM) -X main.version=$(SVERSION) -s -w' -o $(PROGRAM).static $(BUILD_FLAGS);
@@ -261,38 +271,58 @@ $(PROGRAM).static: $(FILES_STAMP) $(GO_FILES) $(MCL_FILES) $(MISC_FILES) $(PO_FI
 export LDFLAGS BUILD_FLAGS
 
 build: LDFLAGS=-s -w ## build a fresh mgmt binary
-build: lang resources funcgen
+build: lang resources
 	@$(MAKE) --no-print-directory $(PROGRAM)
 
 build-debug: LDFLAGS=
-build-debug: lang resources funcgen
+build-debug: lang resources
 	@$(MAKE) --no-print-directory $(PROGRAM)
 
 # if you're using the bad/dev branch, you might want this too!
-baddev: BUILD_FLAGS = -tags 'noaugeas novirt'
-baddev: lang resources funcgen
-	@$(MAKE) --no-print-directory $(PROGRAM)
+baddev: BUILD_FLAGS = -tags=noaugeas,novirt
+baddev: lang resources
+	@$(MAKE) --no-print-directory $(PROGRAM) BUILD_FLAGS="$(BUILD_FLAGS)"
 
 # pattern rule target for (cross)building, mgmt-OS-ARCH will be expanded to the correct build
 # extract os and arch from target pattern
 GOOS=$(firstword $(subst -, ,$*))
 GOARCH=$(lastword $(subst -, ,$*))
-build/mgmt-%: $(FILES_STAMP) $(GO_FILES) $(MCL_FILES) $(MISC_FILES) $(PO_FILES) go.mod go.sum | lang resources funcgen
-	@# If you need to run `go mod tidy` then this can trigger.
-	@if [ "$(PKGNAME)" = "" ]; then echo "\$$(PKGNAME) is empty, test with: go list ."; exit 42; fi
+build/mgmt-%: $(FILES_STAMP) $(DOCUMENTATION_CATALOG) $(GO_FILES) $(MCL_FILES) $(MISC_FILES) $(PO_FILES) go.mod go.sum
 	@echo "Building: $(PROGRAM), os/arch: $*, version: $(SVERSION)..."
 	@# XXX: leave race detector on by default for now. For production
 	@# builds, we can consider turning it off for performance improvements.
 	@# XXX: ./mgmt run --tmp-prefix lang something_fast.mcl > /tmp/race 2>&1 # search for "WARNING: DATA RACE"
-	time env $(GOLANGCGO) GOOS=${GOOS} GOARCH=${GOARCH} go build $(TRIMPATH) $(GOLANGRACE) -ldflags=$(PKGNAME)="-X main.program=$(PROGRAM) -X main.version=$(SVERSION) ${LDFLAGS}" -o $@ $(BUILD_FLAGS)
+	time env $(GOLANGCGO) GOOS=${GOOS} GOARCH=${GOARCH} go build $(TRIMPATH) $(GOLANGRACE) -ldflags="-X main.program=$(PROGRAM) -X main.version=$(SVERSION) ${LDFLAGS}" -o $@ $(BUILD_FLAGS)
 
 # The file lists above are expanded before make considers targets. If a source
 # file is deleted, it disappears from the prerequisites, so this stamp tracks
 # list membership and changes only when files are added or removed.
-$(FILES_STAMP): FORCE
+$(FILES_STAMP): FORCE | lang-syntax resources funcgen
 	@mkdir -p $(@D)
 	@{ $(GO_FILES_FIND); $(MCL_FILES_FIND); $(MISC_FILES_FIND); $(PO_FILES_FIND); } | sort > $@.tmp
 	@if ! test -f $@ || ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm $@.tmp; fi
+
+# Track membership as well as mtimes so removed registrations do not leave
+# stale docs. The Go environment affects which source files are selected.
+$(CATALOG_STAMP): FORCE
+	@set -e; \
+	mkdir -p "$(@D)"; \
+	tmp=$$(mktemp "$@.XXXXXX"); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	{ $(GOHOST_ENV) $(GOLANGCGO) go env GOVERSION GOHOSTOS GOHOSTARCH CGO_ENABLED GOFLAGS; \
+	  printf '%s\n' "$(BUILD_FLAGS)" $(sort $(CATALOG_SOURCES)); } > "$$tmp"; \
+	cmp -s "$$tmp" "$@" || mv "$$tmp" "$@"
+
+# Analyze source with a host tool, not an initialized (possibly cross-built)
+# mgmt binary. The generated wrapper Go source also contributes its comments.
+$(DOCUMENTATION_CATALOG): $(CATALOG_STAMP) $(CATALOG_SOURCES) lang/core/generated_funcs.go Makefile go.mod go.sum
+	@echo "Generating: LSP documentation catalog..."
+	@set -e; \
+	tmpdir=$$(mktemp -d "$(abspath $@).XXXXXX"); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	(cd lang/lsp && $(GOHOST_ENV) $(GOLANGCGO) GOFLAGS="$$(go env GOFLAGS) $(BUILD_FLAGS)" \
+		go run ./internal/gendocs -output "$$tmpdir/$(@F)"); \
+	mv "$$tmpdir/$(@F)" "$@"
 
 FORCE:
 
@@ -301,7 +331,7 @@ FORCE:
 # GOOSARCHES='linux/arm64' GOTAGS='noaugeas novirt' make crossbuild
 # and the output will end up in build/
 crossbuild_targets = $(addprefix build/mgmt-,$(subst /,-,${GOOSARCHES}))
-crossbuild: lang resources funcgen
+crossbuild: lang resources
 	@$(MAKE) --no-print-directory ${crossbuild_targets}
 
 clean: ## clean things up
@@ -315,7 +345,7 @@ clean: ## clean things up
 	rm -f *_stringer.go	# generated by `go generate`
 	rm -f *_mock.go		# generated by `go generate`
 	# crossbuild artifacts
-	rm -f build/mgmt-*
+	rm -f build/mgmt-* $(CATALOG_STAMP)
 
 test: build ## run tests
 	@# recursively run make in child dir named test
@@ -753,9 +783,9 @@ help: ## show this help screen
 
 funcgen: lang/core/generated_funcs.go
 
-lang/core/generated_funcs.go: lang/funcs/funcgen/*.go lang/core/funcgen.yaml lang/funcs/funcgen/templates/generated_funcs.go.tpl
+lang/core/generated_funcs.go: $(wildcard lang/funcs/funcgen/*.go) lang/core/funcgen.yaml lang/funcs/funcgen/templates/generated_funcs.go.tpl go.mod go.sum
 	@echo "Generating: funcs..."
-	@go run `find lang/funcs/funcgen/ -maxdepth 1 -type f -name '*.go' -not -name '*_test.go'` -templates=lang/funcs/funcgen/templates/generated_funcs.go.tpl >/dev/null
+	@$(GOHOST_ENV) go run ./lang/funcs/funcgen -templates=lang/funcs/funcgen/templates/generated_funcs.go.tpl >/dev/null
 	@gofmt -s -w $@
 
 # vim: ts=8

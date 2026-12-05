@@ -49,28 +49,10 @@ func init() {
 			Spec: true,
 		},
 		T: types.NewType("func() ?1"),
-		M: multi.TypeMatch(map[string]interfaces.FuncSig{
+		Implementations: map[string]interfaces.FuncSig{
 			"func() int":   fortyTwo(typInt),
 			"func() float": fortyTwo(typFloat),
-		}),
-		//M: func(typ *types.Type) (interfaces.FuncSig, error) {
-		//	if typ == nil {
-		//		return nil, fmt.Errorf("nil type")
-		//	}
-		//	if typ.Kind != types.KindFunc {
-		//		return nil, fmt.Errorf("not a func")
-		//	}
-		//	if len(typ.Map) != 0 || len(typ.Ord) != 0 {
-		//		return nil, fmt.Errorf("arg count wrong")
-		//	}
-		//	if err := typ.Out.Cmp(types.TypeInt); err == nil {
-		//		return fortyTwo(typInt), nil
-		//	}
-		//	if err := typ.Out.Cmp(types.TypeFloat); err == nil {
-		//		return fortyTwo(typFloat), nil
-		//	}
-		//	return nil, fmt.Errorf("can't use return type of: %s", typ.Out)
-		//},
+		},
 		D: FortyTwo, // get the docs from this
 	})
 }

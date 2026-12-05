@@ -47,32 +47,10 @@ func init() {
 			Spec: false, // important!
 		},
 		T: types.NewType("func(x ?1) bool"), // ?1 is bool or str
-		C: simple.TypeMatch([]string{
+		Types: []string{
 			"func(x bool) bool",
 			"func(x str) bool",
-		}),
-		//C: func(typ *types.Type) error {
-		//	if typ == nil {
-		//		return fmt.Errorf("nil type")
-		//	}
-		//	if typ.Kind != types.KindFunc {
-		//		return fmt.Errorf("not a func")
-		//	}
-		//	if len(typ.Map) != 1 || len(typ.Ord) != 1 {
-		//		return fmt.Errorf("arg count wrong")
-		//	}
-		//	if err := typ.Out.Cmp(types.TypeBool); err != nil {
-		//		return err
-		//	}
-		//	t := typ.Map[typ.Ord[0]]
-		//	if t.Cmp(types.TypeBool) == nil {
-		//		return nil // func(bool) int
-		//	}
-		//	if t.Cmp(types.TypeStr) == nil {
-		//		return nil // func(str) int
-		//	}
-		//	return fmt.Errorf("can't check type of: %s", t)
-		//},
+		},
 		F: Panic,
 	})
 	simple.Register(funcs.PanicDebugFuncName, &simple.Scaffold{

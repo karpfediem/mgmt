@@ -129,7 +129,7 @@ func ScopeProgram(program interfaces.Stmt, data *interfaces.Data, hostname strin
 	if err != nil {
 		return nil, errwrap.Wrapf(err, "could not interpolate AST")
 	}
-	scope, err := InitialScope(hostname)
+	scope, err := initialScope(hostname, data.Registry)
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +145,10 @@ func ScopeProgram(program interfaces.Stmt, data *interfaces.Data, hostname strin
 // InitialScope constructs the compiler's built-in bindings before user code
 // or imports add their own names.
 func InitialScope(hostname string) (*interfaces.Scope, error) {
+	return initialScope(hostname, nil)
+}
+
+func initialScope(hostname string, registry *interfaces.RegistryObserver) (*interfaces.Scope, error) {
 	variables := map[string]interfaces.Expr{
 		"purpleidea": &ast.ExprStr{V: "hello world!"},
 		"hostname":   &ast.ExprStr{V: hostname},
@@ -154,9 +158,19 @@ func InitialScope(hostname string) (*interfaces.Scope, error) {
 	if err != nil {
 		return nil, errwrap.Wrapf(err, "couldn't merge in consts")
 	}
+	functions := ast.FuncPrefixToFunctionsScope("")
+	if registry != nil {
+		prefix := vars.ConstNamespace + interfaces.ModuleSep
+		for name, target := range consts {
+			registry.Binding(target, prefix+name, false)
+		}
+		for name, target := range functions {
+			registry.Binding(target, name, false)
+		}
+	}
 	return &interfaces.Scope{
 		Variables: variables,
-		Functions: ast.FuncPrefixToFunctionsScope(""),
+		Functions: functions,
 	}, nil
 }
 

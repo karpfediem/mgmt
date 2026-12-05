@@ -31,11 +31,18 @@ variables, named MCL functions, and classes. For example, `build()` refers to
 a function, `$build()` calls a value stored in a variable, and `include build` refers to
 a class. The same spelling does not make these references interchangeable.
 
+Use the document outline to see functions, classes, variables, and resources
+in the active buffer. Highlighting a binding marks its declaration and its
+uses in that file; use Find All References to search other files as well.
+
 Find All References works from the declaration or a use, including a
 qualified call or include in an importing file. The editor can request that
-the declaration be included. Hover reports checked types for variable values,
-not the return type of a call when the cursor is on its name. Builtins without
-an MCL source declaration have no reference list. A class body that is never
+the declaration be included. Hover and completion can show documentation for
+builtins, module members, and resource fields. To open the Go implementation
+of a builtin, explicitly set `MGMT_SOURCE_DIR` to matching `mgmt` sources
+before starting the editor. The checkout is not needed for documentation or
+completion. Builtins without an MCL source declaration have no MCL
+reference list. A class body that is never
 included is not scoped, so its uses are not reported.
 
 The syntax authority is the compiler in the `mgmt` executable that runs the
@@ -44,8 +51,9 @@ that grammar. For example, older revisions used `||` after a lookup; current
 MCL uses `<|>`. To edit an older dialect, the server must be built with that
 dialect's compiler. The editor does not reinterpret a rejected operator.
 
-Editors that negotiate full-document semantic tokens can also use this grammar
-for highlighting. Tokens describe roles, not colors: for example, `collect`
+Editors can request semantic tokens for a range or the full document, and
+can request updates to a previous full result. Tokens describe roles, not
+colors: for example, `collect`
 introduces a resource collection statement but names a namespace in
 `collect.res(...)`. The client chooses how to display those roles.
 
@@ -61,9 +69,11 @@ other names still refer to the same declarations, the rename is refused.
 
 Open the project folder in your editor. The server uses the local folders
 reported by the editor in `workspaceFolders`, or its local `rootUri` when no
-local workspace folders are supplied. No project-specific LSP settings are
-needed. Without a usable local folder, the server resolves imports from open
-MCL buffers only.
+local workspace folders are supplied. Standard layouts need no extra
+settings. For modules stored elsewhere, set `initializationOptions.moduleRoots`
+to a list of directories, or set `MCL_MODULE_ROOTS` before launching the
+server. Use the platform path separator for the environment variable.
+Editors can update the roots through `workspace/didChangeConfiguration`.
 
 Go to Definition, Hover, and Find All References work across local imports,
 including uses in programs that are not open. The server uses the compiler to
@@ -73,12 +83,21 @@ prevent a valid result, and a use that resolves to different declarations in
 different programs does not jump to an arbitrary one.
 
 Open buffers override saved files; closing a buffer discards the override.
-The server checks for saved changes between requests, reads source and module
-metadata only inside the workspace folder, and does not follow symlinks.
+The server checks for saved changes between requests. Extra module directories
+are explicit inputs, not permission to search the rest of the filesystem.
 If the workspace exceeds the analysis limits, the server reports an error
 rather than presenting an incomplete reference list.
 
 The server does not run code, fetch modules, or apply configuration.
+
+For CI, `mgmt lsp validate --format json --root-path /path/to/project file.mcl`
+prints editor diagnostics and exits nonzero when it reports any. Omit
+`--format json` for human-readable output. This is separate from
+`mgmt check lang`. For one completion request, pipe the current buffer to
+`mgmt lsp complete --uri file:///path/to/file.mcl --line 0 --character 0`;
+the cursor is zero-based and counts UTF-16 code units. Each output row holds
+four base64-encoded, tab-separated fields: label, kind, detail, and insertion
+text. Both commands accept repeated `--module-root` options.
 
 ## Theory
 

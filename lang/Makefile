@@ -35,7 +35,7 @@ all: build
 build: parser/lexer.nn.go parser/y.go interpolate/parse.generated.go
 
 clean:
-	@rm -f parser/lexer.nn.go parser/y.go parser/y.output interpolate/parse.generated.go || true
+	@rm -f parser/lexer.nn.go parser/y.go parser/y.output interpolate/parse.generated.go lsp/documentation_catalog.json || true
 
 parser/lexer.nn.go: parser/lexer.nex parser/lexer-state-reuse.patch parser/lexer-token-stream.patch parser/lexer-completion.awk
 	@echo "Generating: lexer..."

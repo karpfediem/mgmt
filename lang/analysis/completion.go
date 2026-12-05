@@ -50,14 +50,39 @@ import (
 // unfinished expression or a different missing import must not block this one.
 // metadataPath is empty unless entry is the main file of that metadata input.
 func (s *WorkspaceSnapshot) CompletionImportScope(ctx context.Context, entry, metadataPath, name string) (variables, functions, classes []string) {
+	exports := s.completionImports(ctx, entry, metadataPath, name, false)
+	return exports.Variables, exports.Functions, exports.Classes
+}
+
+// CompletionClassDeclaration identifies a project class in a captured input.
+type CompletionClassDeclaration struct {
+	Span Span
+	Text string
+}
+
+// CompletionImportExports contains the scoped names of one import and the
+// source declarations of any project classes requested by the caller.
+type CompletionImportExports struct {
+	Variables, Functions, Classes []string
+	ClassDeclarations             map[string]CompletionClassDeclaration
+}
+
+// CompletionImportScopeWithClasses also indexes class declarations from the
+// guarded compiler snapshot. Embedded sources are not reported as project files.
+func (s *WorkspaceSnapshot) CompletionImportScopeWithClasses(ctx context.Context, entry, metadataPath, name string) CompletionImportExports {
+	return s.completionImports(ctx, entry, metadataPath, name, true)
+}
+
+func (s *WorkspaceSnapshot) completionImports(ctx context.Context, entry, metadataPath, name string, classDocs bool) CompletionImportExports {
 	if ctx.Err() != nil {
-		return nil, nil, nil
+		return CompletionImportExports{}
 	}
 	workspace := &workspaceFS{
 		rootPath: s.root,
 		overlays: s.files,
 		blocked:  s.blocked,
 		dirs:     s.dirs,
+		imports:  s.imports,
 		sources:  make(map[string]*source),
 	}
 	fs := util.NewIOFs(workspace)
@@ -67,6 +92,7 @@ func (s *WorkspaceSnapshot) CompletionImportScope(ctx context.Context, entry, me
 		Base:            filepath.Dir(entry) + "/",
 		Metadata:        &interfaces.Metadata{Main: filepath.Base(entry)},
 		Modules:         filepath.Join(s.root, interfaces.ModuleDirectory) + "/",
+		ResolveImport:   s.imports.resolver(fs),
 		StrInterpolater: interpolate.StrInterpolate,
 		StaticOnly:      true,
 		Logf:            func(string, ...interface{}) {},
@@ -80,13 +106,13 @@ func (s *WorkspaceSnapshot) CompletionImportScope(ctx context.Context, entry, me
 	if metadataPath != "" {
 		input, err := inputs.ParseFileInput(metadataPath, fs)
 		if err != nil {
-			return nil, nil, nil
+			return CompletionImportExports{}
 		}
 		data.Base, data.Metadata, data.Files = input.Base, input.Metadata, input.Files
 	}
 	graph, err := pgraph.NewGraph("completionImports")
 	if err != nil {
-		return nil, nil, nil
+		return CompletionImportExports{}
 	}
 	data.Imports = &pgraph.SelfVertex{Graph: graph}
 	graph.AddVertex(data.Imports)
@@ -94,7 +120,29 @@ func (s *WorkspaceSnapshot) CompletionImportScope(ctx context.Context, entry, me
 	program := &ast.StmtProg{Body: []interfaces.Stmt{&ast.StmtImport{Name: name, Alias: alias}}}
 	scoped, err := lang.ScopeProgram(program, data, "")
 	if err != nil {
-		return nil, nil, nil
+		return CompletionImportExports{}
 	}
-	return scoped.(*ast.StmtProg).ImportedNames(alias)
+	prog := scoped.(*ast.StmtProg)
+	var exports CompletionImportExports
+	exports.Variables, exports.Functions, exports.Classes = prog.ImportedNames(alias)
+	if classDocs && len(exports.Classes) > 0 {
+		trace := bindingTrace{fs: fs, sources: workspace.sources}
+		for _, name := range exports.Classes {
+			area := prog.ImportedClassLocation(alias, name)
+			if file, path, start, ok := trace.start(area); ok {
+				end, ok := file.offset(area.End())
+				if !ok || end <= start {
+					continue
+				}
+				if exports.ClassDeclarations == nil {
+					exports.ClassDeclarations = make(map[string]CompletionClassDeclaration)
+				}
+				exports.ClassDeclarations[name] = CompletionClassDeclaration{
+					Span: Span{Path: path, Start: start, End: end},
+					Text: file.text,
+				}
+			}
+		}
+	}
+	return exports
 }

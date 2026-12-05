@@ -32,13 +32,15 @@ package lsp
 import (
 	"encoding/json"
 	"slices"
+	"strconv"
 
 	"github.com/purpleidea/mgmt/lang/parser"
 )
 
 type semanticTokensClientCapabilities struct {
 	Requests struct {
-		Full json.RawMessage `json:"full"` // A boolean or an object with options.
+		Full  json.RawMessage `json:"full"` // A boolean or an object with options.
+		Range json.RawMessage `json:"range"`
 	} `json:"requests"`
 	TokenTypes     []string `json:"tokenTypes"`
 	TokenModifiers []string `json:"tokenModifiers"`
@@ -52,24 +54,38 @@ type semanticTokensLegend struct {
 
 type semanticTokensOptions struct {
 	Legend semanticTokensLegend `json:"legend"`
-	Full   bool                 `json:"full"`
+	Full   any                  `json:"full,omitempty"` // true or semanticTokensFullOptions
+	Range  bool                 `json:"range,omitempty"`
 
 	typeIndexes  map[string]uint32
 	modifierBits map[string]uint32
+}
+
+type semanticTokensFullOptions struct {
+	Delta bool `json:"delta"`
 }
 
 func negotiateSemanticTokens(client *semanticTokensClientCapabilities) *semanticTokensOptions {
 	if client == nil || !slices.Contains(client.Formats, "relative") {
 		return nil
 	}
-	if full := client.Requests.Full; len(full) == 0 || full[0] != '{' && string(full) != "true" {
+	rangeSupported := semanticTokenRequestSupported(client.Requests.Range)
+	fullSupported := semanticTokenRequestSupported(client.Requests.Full)
+	if !rangeSupported && !fullSupported {
 		return nil
 	}
 
 	options := &semanticTokensOptions{
-		Full:         true,
+		Range:        rangeSupported,
 		typeIndexes:  make(map[string]uint32),
 		modifierBits: make(map[string]uint32),
+	}
+	if fullSupported {
+		options.Full = true
+		var full semanticTokensFullOptions
+		if client.Requests.Full[0] == '{' && json.Unmarshal(client.Requests.Full, &full) == nil && full.Delta {
+			options.Full = full
+		}
 	}
 	for _, kind := range []string{
 		"namespace", "type", "class", "parameter", "variable", "property", "function",
@@ -93,26 +109,163 @@ func negotiateSemanticTokens(client *semanticTokensClientCapabilities) *semantic
 	return options
 }
 
-func (s *server) semanticTokensRequest(id, params json.RawMessage) error {
-	if s.semanticTokens == nil {
+func semanticTokenRequestSupported(request json.RawMessage) bool {
+	return len(request) > 0 && (request[0] == '{' || string(request) == "true")
+}
+
+type semanticTokenResult struct {
+	ResultID string   `json:"resultId,omitempty"`
+	Data     []uint32 `json:"data"`
+}
+
+type semanticTokenDocument struct {
+	data   []uint32
+	last   semanticTokenResult
+	served bool // Whether data is the last full-document result.
+}
+
+func (doc *semanticTokenDocument) update(data []uint32) {
+	// A client only needs the result it last received. Keep it until the
+	// next full-document response, even across intervening document changes.
+	doc.served = doc.last.ResultID != "" && slices.Equal(doc.last.Data, data)
+	if doc.served {
+		doc.data = doc.last.Data
+	} else {
+		doc.data = data
+	}
+}
+
+type semanticTokenEdit struct {
+	Start       int      `json:"start"`
+	DeleteCount int      `json:"deleteCount"`
+	Data        []uint32 `json:"data,omitempty"`
+}
+
+type semanticTokenDelta struct {
+	ResultID string              `json:"resultId"`
+	Edits    []semanticTokenEdit `json:"edits"`
+}
+
+func (s *server) semanticTokensRequest(method string, id, params json.RawMessage) error {
+	options := s.semanticTokens
+	rangeRequest := method == "textDocument/semanticTokens/range"
+	deltaRequest := method == "textDocument/semanticTokens/full/delta"
+	if options == nil || rangeRequest && !options.Range || !rangeRequest && options.Full == nil {
+		return s.fail(id, codeMethodNotFound, "Method not found")
+	}
+	_, deltaSupported := options.Full.(semanticTokensFullOptions)
+	if deltaRequest && !deltaSupported {
 		return s.fail(id, codeMethodNotFound, "Method not found")
 	}
 	var p struct {
 		TextDocument struct {
 			URI string `json:"uri"`
 		} `json:"textDocument"`
+		Range            *sourceRange `json:"range"`
+		PreviousResultID *string      `json:"previousResultId"`
 	}
-	if err := json.Unmarshal(params, &p); err != nil || p.TextDocument.URI == "" {
+	if err := json.Unmarshal(params, &p); err != nil || p.TextDocument.URI == "" ||
+		rangeRequest && (p.Range == nil || !validSemanticRange(*p.Range)) ||
+		deltaRequest && p.PreviousResultID == nil {
 		return s.fail(id, codeInvalidParams, "Invalid params")
 	}
-	data := s.documents[p.TextDocument.URI].semanticData
-	if data == nil {
-		data = []uint32{} // LSP requires an array, even when clearing tokens.
+	doc, open := s.documents[p.TextDocument.URI]
+	full := semanticTokenResult{Data: doc.semantic.data}
+	if full.Data == nil {
+		full.Data = []uint32{} // LSP requires an array, even when clearing tokens.
 	}
-	result := struct {
-		Data []uint32 `json:"data"`
-	}{Data: data}
+	var result any
+	switch {
+	case rangeRequest:
+		full.Data = semanticDataInRange(full.Data, *p.Range)
+	case deltaSupported && open:
+		previous := doc.semantic.last
+		if !doc.semantic.served {
+			s.semanticTokenSequence++ // Never reuse a result ID across documents or reopen.
+			doc.semantic.last = semanticTokenResult{
+				ResultID: strconv.FormatUint(s.semanticTokenSequence, 10),
+				Data:     doc.semantic.data,
+			}
+			doc.semantic.served = true
+			s.documents[p.TextDocument.URI] = doc
+		}
+		full.ResultID = doc.semantic.last.ResultID
+		if deltaRequest && previous.ResultID != "" && previous.ResultID == *p.PreviousResultID {
+			edits := []semanticTokenEdit{}
+			if *p.PreviousResultID != full.ResultID {
+				edits = semanticTokenEdits(previous.Data, full.Data)
+			}
+			result = semanticTokenDelta{ResultID: full.ResultID, Edits: edits}
+		}
+	}
+	if result == nil {
+		result = full
+	}
 	return writeFrame(s.out, response{JSONRPC: jsonRPCVersion, ID: id, Result: result})
+}
+
+// Edit the integer array, not the token tuples. An insertion or movement can
+// leave all but one field of a changed token identical.
+func semanticTokenEdits(previous, current []uint32) []semanticTokenEdit {
+	start := 0
+	for start < len(previous) && start < len(current) && previous[start] == current[start] {
+		start++
+	}
+	oldEnd, newEnd := len(previous), len(current)
+	if start == oldEnd && start == newEnd {
+		return []semanticTokenEdit{}
+	}
+	for oldEnd > start && newEnd > start && previous[oldEnd-1] == current[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+	return []semanticTokenEdit{{Start: start, DeleteCount: oldEnd - start, Data: current[start:newEnd]}}
+}
+
+func semanticPositionBefore(a, b position) bool {
+	return a.Line < b.Line || a.Line == b.Line && a.Character < b.Character
+}
+
+func validSemanticRange(r sourceRange) bool {
+	return r.Start.Line >= 0 && r.Start.Character >= 0 && r.End.Line >= 0 && r.End.Character >= 0 &&
+		!semanticPositionBefore(r.End, r.Start)
+}
+
+func semanticDataInRange(data []uint32, r sourceRange) []uint32 {
+	if r.Start == r.End {
+		return []uint32{}
+	}
+	first, end := -1, len(data)
+	var start, firstStart position
+	for i := 0; i < len(data); i += 5 {
+		if data[i] == 0 {
+			start.Character += int(data[i+1])
+		} else {
+			start.Line += int(data[i])
+			start.Character = int(data[i+1])
+		}
+		if !semanticPositionBefore(start, r.End) {
+			end = i
+			break
+		}
+		// Include whole tokens overlapping either end of the range.
+		tokenEnd := position{Line: start.Line, Character: start.Character + int(data[i+2])}
+		if first < 0 && semanticPositionBefore(r.Start, tokenEnd) {
+			first, firstStart = i, start
+		}
+	}
+	if first < 0 {
+		return []uint32{}
+	}
+	ranged := data[first:end]
+	// Subsequent tokens are still relative to each other. Only the first
+	// token needs rebasing to the document origin, not to the range start.
+	line, character := uint32(firstStart.Line), uint32(firstStart.Character)
+	if ranged[0] != line || ranged[1] != character {
+		ranged = slices.Clone(ranged)
+		ranged[0], ranged[1] = line, character
+	}
+	return ranged
 }
 
 // encode walks the ordered compiler spans and the gaps between them once.

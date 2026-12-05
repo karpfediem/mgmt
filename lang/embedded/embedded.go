@@ -80,6 +80,15 @@ func Lookup(module string) (engine.Fs, error) {
 	return engineFS, nil
 }
 
+// ModuleNames iterates the registered fully embedded module names.
+func ModuleNames(yield func(string) bool) {
+	for name := range registeredEmbeds {
+		if !yield(name) {
+			return
+		}
+	}
+}
+
 // MergeFS merges multiple filesystems and returns an fs.FS. It is provided as a
 // helper function to abstract away the underlying implementation in case we
 // ever wish to replace it with something more performant or ergonomic.

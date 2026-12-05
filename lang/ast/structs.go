@@ -4979,7 +4979,16 @@ func (obj *StmtProg) nextVertex(info *interfaces.ImportData) (*pgraph.SelfVertex
 
 // importScope is a helper function called from SetScope. If it can't find a
 // particular scope, then it can also run the downloader if it is available.
-func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.Scope, importedAt *interfaces.Textarea) (*interfaces.Scope, error) {
+func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.Scope, importedAt *interfaces.Textarea) (_ *interfaces.Scope, err error) {
+	native := false
+	if registry := obj.data.Registry; registry != nil {
+		defer func() {
+			if err == nil {
+				registry.Import(importedAt, info.Name, native)
+			}
+		}()
+	}
+
 	if obj.data.Debug {
 		obj.data.Logf("import: %s", info.Name)
 	}
@@ -5023,19 +5032,48 @@ func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.
 		// not try to copy them in from disk or it won't succeed.
 		input.Files = []string{} // clear
 
-		embeddedScope, err := obj.importScopeWithParsedInputs(input, newScope, nextVertex, importedAt)
+		embeddedScope, err := obj.importScopeWithParsedInputs(input, newScope, nextVertex, importedAt, info.Name)
 		if err != nil {
 			return nil, errwrap.Wrapf(err, "embedded import of `%s` failed", info.Name)
 		}
+		native = true
 		return embeddedScope, nil
 	}
 
-	if info.IsSystem { // system imports are the exact name, eg "fmt"
+	var systemErr error
+	if info.IsSystem { // a real system module takes precedence over editor paths
 		systemScope, err := obj.importSystemScope(info.Name, importedAt)
-		if err != nil {
-			return nil, errwrap.Wrapf(err, "system import of `%s` failed", info.Name)
+		if err == nil {
+			native = true
+			return systemScope, nil
 		}
-		return systemScope, nil
+		systemErr = err
+	}
+
+	if resolve := obj.data.ResolveImport; resolve != nil {
+		filename, err := resolve(obj.data.Base, obj.data.Metadata, info)
+		if err != nil {
+			return nil, err
+		}
+		if filename != "" {
+			nextVertex, err := obj.nextVertex(info)
+			if err != nil {
+				return nil, err
+			}
+			imported, err := obj.importScopeWithInputs(filename, scope, nextVertex, importedAt)
+			if err != nil {
+				kind := "remote"
+				if info.IsLocal {
+					kind = "local"
+				}
+				return nil, errwrap.Wrapf(err, "%s import of `%s` failed", kind, info.Name)
+			}
+			return imported, nil
+		}
+	}
+
+	if info.IsSystem {
+		return nil, errwrap.Wrapf(systemErr, "system import of `%s` failed", info.Name)
 	}
 
 	nextVertex, err := obj.nextVertex(info) // everyone below us uses this!
@@ -5132,12 +5170,7 @@ func (obj *StmtProg) importSystemScope(name string, importedAt *interfaces.Texta
 	// lexes and parses the compiled in code, and adds that on top of the
 	// scope. we error if there's a duplicate!
 
-	isEmpty := true // assume empty (which should cause an error)
-
 	functions := FuncPrefixToFunctionsScope(name) // runs funcs.LookupPrefix
-	if len(functions) > 0 {
-		isEmpty = false
-	}
 
 	// perform any normal "startup" for these functions...
 	for _, fn := range functions {
@@ -5151,14 +5184,21 @@ func (obj *StmtProg) importSystemScope(name string, importedAt *interfaces.Texta
 
 	// TODO: pass `data` into ast.VarPrefixToVariablesScope ?
 	variables := VarPrefixToVariablesScope(name) // strips prefix!
+	if registry := obj.data.Registry; registry != nil {
+		prefix := name + interfaces.ModuleSep
+		for member, target := range functions {
+			registry.Binding(target, prefix+member, false)
+		}
+		for member, target := range variables {
+			registry.Binding(target, prefix+member, false)
+		}
+	}
 
 	// initial scope, built from core golang code
 	scope := &interfaces.Scope{
 		// TODO: we could use the core API for variables somehow...
 		Variables: variables,
 		Functions: functions, // map[string]Expr
-		// TODO: we could add a core API for classes too!
-		//Classes: make(map[string]interfaces.Stmt),
 	}
 
 	// TODO: the obj.data.Fs filesystem handle is unused for now, but might
@@ -5174,9 +5214,9 @@ func (obj *StmtProg) importSystemScope(name string, importedAt *interfaces.Texta
 	sort.Strings(paths)
 	newScope := interfaces.EmptyScope()
 	// XXX: consider using a virtual `append *` statement to combine these instead.
+	prefix := name + "/"
 	for _, p := range paths {
 		// we only want code from this prefix
-		prefix := funcs.CoreDir + name + "/"
 		if !strings.HasPrefix(p, prefix) {
 			continue
 		}
@@ -5268,9 +5308,7 @@ func (obj *StmtProg) importSystemScope(name string, importedAt *interfaces.Texta
 			return nil, err
 		}
 
-		if !prog.scope.IsEmpty() {
-			isEmpty = false // this module/scope isn't empty
-		}
+		prog.observeEmbeddedRegistry(name)
 
 		// save a reference to the prog for future usage in TypeCheck/Graph/Etc...
 		// XXX: we don't need to do this if we can combine with Append!
@@ -5285,6 +5323,9 @@ func (obj *StmtProg) importSystemScope(name string, importedAt *interfaces.Texta
 		}
 	}
 
+	// Go bindings don't supply classes. Transfer the bundled MCL classes
+	// directly instead of merging them into the absent Go class map.
+	scope.Classes, newScope.Classes = newScope.Classes, nil
 	if err := scope.Merge(newScope); err != nil { // errors if something was overwritten
 		// XXX: we get a false positive b/c we overwrite the initial scope!
 		// XXX: when we switch to append, this problem will go away...
@@ -5294,7 +5335,7 @@ func (obj *StmtProg) importSystemScope(name string, importedAt *interfaces.Texta
 	// when importing a system scope, we only error if there are zero class,
 	// function, or variable statements in the scope. We error in this case,
 	// because it is non-sensical to import such a scope.
-	if isEmpty {
+	if scope.IsEmpty() {
 		return nil, fmt.Errorf("could not find any non-empty scope named: %s", name)
 	}
 
@@ -5313,12 +5354,12 @@ func (obj *StmtProg) importScopeWithInputs(s string, scope *interfaces.Scope, pa
 		return nil, errwrap.Wrapf(err, "could not activate an input parser")
 	}
 
-	return obj.importScopeWithParsedInputs(input, scope, parentVertex, importedAt)
+	return obj.importScopeWithParsedInputs(input, scope, parentVertex, importedAt, "")
 }
 
 // importScopeWithParsedInputs returns a local or remote scope from an already
 // parsed inputs string which presents as a parsed input struct.
-func (obj *StmtProg) importScopeWithParsedInputs(input *inputs.ParsedInput, scope *interfaces.Scope, parentVertex *pgraph.SelfVertex, importedAt *interfaces.Textarea) (*interfaces.Scope, error) {
+func (obj *StmtProg) importScopeWithParsedInputs(input *inputs.ParsedInput, scope *interfaces.Scope, parentVertex *pgraph.SelfVertex, importedAt *interfaces.Textarea, embeddedModule string) (*interfaces.Scope, error) {
 	// TODO: rm this old, and incorrect, linear file duplicate checking...
 	// recursion detection (i guess following the imports has to be a dag!)
 	// run recursion detection by checking for duplicates in the seen files
@@ -5383,12 +5424,17 @@ func (obj *StmtProg) importScopeWithParsedInputs(input *inputs.ParsedInput, scop
 		OnVariableBinding:     obj.data.OnVariableBinding,
 		OnVariableDeclaration: obj.data.OnVariableDeclaration,
 		OnNamedReference:      obj.data.OnNamedReference,
+		OnImportReference:     obj.data.OnImportReference,
+		Registry:              obj.data.Registry,
 		StaticOnly:            obj.data.StaticOnly,
 		//World: obj.data.World, // TODO: do we need this?
 
 		//Prefix: obj.Prefix, // TODO: add a path on?
 		Debug: obj.data.Debug,
 		Logf:  logf,
+	}
+	if input.FS == obj.data.Fs {
+		data.ResolveImport = obj.data.ResolveImport
 	}
 	// some of this might happen *after* interpolate in SetScope or later...
 	if err := ast.Init(data); err != nil {
@@ -5440,6 +5486,9 @@ func (obj *StmtProg) importScopeWithParsedInputs(input *inputs.ParsedInput, scop
 	if prog.scope.IsEmpty() {
 		return nil, fmt.Errorf("could not find any non-empty scope")
 	}
+	if embeddedModule != "" {
+		prog.observeEmbeddedRegistry(embeddedModule)
+	}
 	if obj.data.Debug {
 		obj.data.Logf("imported scope:")
 		for k, v := range prog.scope.Variables {
@@ -5455,6 +5504,26 @@ func (obj *StmtProg) importScopeWithParsedInputs(input *inputs.ParsedInput, scop
 	obj.importFiles = append(obj.importFiles, input.Files...) // save for CollectFiles
 
 	return prog.scope, nil
+}
+
+// observeEmbeddedRegistry identifies declarations exported by a bundled MCL
+// program, not inherited names or the module's own imports.
+func (obj *StmtProg) observeEmbeddedRegistry(module string) {
+	registry := obj.data.Registry
+	if registry == nil {
+		return
+	}
+	prefix := module + interfaces.ModuleSep
+	for _, stmt := range obj.Body {
+		switch declaration := stmt.(type) {
+		case *StmtBind:
+			registry.Binding(obj.scope.Variables[declaration.Ident], prefix+declaration.Ident, true)
+		case *StmtFunc:
+			registry.Binding(obj.scope.Functions[declaration.Name], prefix+declaration.Name, true)
+		case *StmtClass:
+			registry.Binding(obj.scope.Classes[declaration.Name], prefix+declaration.Name, true)
+		}
+	}
 }
 
 // SetScope propagates the scope into its list of statements. It does so
@@ -5484,6 +5553,7 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 	newVariables := make(map[string]string)
 	newFunctions := make(map[string]string)
 	newClasses := make(map[string]string)
+	var importOrigins map[interfaces.ImportedName]*interfaces.ImportOrigin
 	// TODO: If we added .Ordering() for *StmtImport, we could combine this
 	// loop with the main nodeOrder sorted topological ordering loop below!
 	for _, x := range obj.Body {
@@ -5524,6 +5594,17 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 			return interfaces.HighlightHelper(imp, obj.data.Logf, err)
 		}
 
+		var origin *interfaces.ImportOrigin
+		if obj.data.OnImportReference != nil && alias != interfaces.BareSymbol {
+			if importOrigins == nil {
+				importOrigins = make(map[interfaces.ImportedName]*interfaces.ImportOrigin)
+			}
+			origin = &interfaces.ImportOrigin{
+				Alias: alias, Explicit: imp.Alias != "", Location: imp.SourceArea(),
+			}
+			obj.data.OnImportReference(origin, nil)
+		}
+
 		// read from stored scope which was previously saved in SetScope
 		// add to scope, (overwriting, aka shadowing is ok)
 		// rename scope values, adding the alias prefix
@@ -5545,6 +5626,9 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 			}
 			newVariables[newName] = imp.Name
 			newScope.Variables[newName] = x // merge
+			if origin != nil {
+				importOrigins[interfaces.ImportedName{Name: newName, Target: x}] = origin
+			}
 		}
 		for name, x := range importedScope.Functions {
 			newName := alias + interfaces.ModuleSep + name
@@ -5562,6 +5646,9 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 			}
 			newFunctions[newName] = imp.Name
 			newScope.Functions[newName] = x
+			if origin != nil {
+				importOrigins[interfaces.ImportedName{Name: newName, Target: x}] = origin
+			}
 		}
 		for name, x := range importedScope.Classes {
 			newName := alias + interfaces.ModuleSep + name
@@ -5579,6 +5666,9 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 			}
 			newClasses[newName] = imp.Name
 			newScope.Classes[newName] = x
+			if origin != nil {
+				importOrigins[interfaces.ImportedName{Name: newName, Target: x}] = origin
+			}
 		}
 
 		// everything has been merged, move on to next import...
@@ -5587,6 +5677,7 @@ func (obj *StmtProg) SetScope(scope *interfaces.Scope) error {
 			aliases[alias] = struct{}{}
 		}
 	}
+	newScope.AddImportOrigins(importOrigins)
 
 	// TODO: this could be called once at the top-level, and then cached...
 	// TODO: it currently gets called inside child programs, which is slow!
@@ -6944,6 +7035,7 @@ func (obj *StmtInclude) SetScope(scope *interfaces.Scope) error {
 		return fmt.Errorf("class scope of `%s` does not contain a class", obj.Name)
 	}
 	observeNamedReference(obj.data, class, obj.NameTextarea, false)
+	observeImportReference(obj.data, scope, obj.Name, class, obj.NameTextarea)
 
 	// Is it even possible for the signatures to not match?
 	if len(class.Args) != len(obj.Args) {
@@ -7036,6 +7128,9 @@ func (obj *StmtInclude) SetScope(scope *interfaces.Scope) error {
 	if copied != class {
 		// The instantiated class can itself be re-exported by an include alias.
 		observeNamedReference(copied.data, copied, copied.NameTextarea, true)
+		if registry := obj.data.Registry; registry != nil && obj.Alias != "" {
+			registry.Alias(copied, class)
+		}
 	}
 	newScope.Iterated = scope.Iterated // very important!
 
@@ -10735,6 +10830,7 @@ func (obj *ExprCall) SetScope(scope *interfaces.Scope, sctx map[string]interface
 		target = f
 	}
 	observeNamedReference(obj.data, target, obj.NameTextarea, false)
+	observeImportReference(obj.data, scope, obj.Name, target, obj.NameTextarea)
 
 	// NOTE: We previously used a findExprPoly helper function here.
 	if polymorphicTarget, isExprPoly := target.(*ExprPoly); isExprPoly {
@@ -11602,6 +11698,16 @@ func (obj *ExprVar) SetScope(scope *interfaces.Scope, sctx map[string]interfaces
 func (obj *ExprVar) observeBinding(target interfaces.Expr) {
 	if obj.data != nil && obj.data.OnVariableBinding != nil && obj.IsSet() && obj.Path() != "" {
 		obj.data.OnVariableBinding(obj, target)
+	}
+	observeImportReference(obj.data, obj.scope, obj.Name, target, &obj.Textarea)
+}
+
+func observeImportReference(data *interfaces.Data, scope *interfaces.Scope, name string, target interfaces.Node, location *interfaces.Textarea) {
+	if data == nil || data.OnImportReference == nil || location == nil || !strings.Contains(name, interfaces.ModuleSep) {
+		return
+	}
+	if origin := scope.ImportOrigin(name, target); origin != nil {
+		data.OnImportReference(origin, location)
 	}
 }
 

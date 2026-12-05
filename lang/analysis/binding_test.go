@@ -74,3 +74,23 @@ func TestReferencesAmbiguousObservations(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeRegistryBindingAmbiguity(t *testing.T) {
+	const path = "/snapshot/main.mcl"
+	shared := Span{Path: path, Start: 20, End: 30}
+	unique := Span{Path: path, Start: 40, End: 50}
+	native, embedded, unknown := &ast.ExprStr{}, &ast.ExprStr{}, &ast.ExprStr{}
+	for _, other := range []*ast.ExprStr{embedded, unknown} {
+		trace := newBindingTrace(nil, nil)
+		trace.registry.recordBinding(native, "module.call", false)
+		trace.registry.recordBinding(embedded, "module.call", true)
+		trace.bindings = []binding{{shared, native}, {shared, other}, {shared, native}, {unique, native}}
+		result := trace.result(nil)
+		if got, ok := result.Lookup(path, shared.Start); !ok || got.Registry != "" || got.Embedded {
+			t.Errorf("conflicting compiler instances = %+v, %t; want no native provenance", got, ok)
+		}
+		if got, ok := result.Lookup(path, unique.Start); !ok || got.Registry != "module.call" || got.Embedded {
+			t.Errorf("unambiguous compiler binding = %+v, %t; want native module.call", got, ok)
+		}
+	}
+}

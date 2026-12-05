@@ -31,15 +31,12 @@ package lsp
 
 import (
 	"context"
-	"os"
+	"io/fs"
 	"path"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/purpleidea/mgmt/lang/analysis"
-	"github.com/purpleidea/mgmt/lang/core"
-	"github.com/purpleidea/mgmt/lang/funcs"
 	"github.com/purpleidea/mgmt/lang/interfaces"
 	langUtil "github.com/purpleidea/mgmt/lang/util"
 )
@@ -60,46 +57,36 @@ func (w *completionWorkspace) open() bool {
 		return w.graph != nil
 	}
 	w.opened = true
-	root := openDiscoveryRoot(w.server.roots, w.entry)
-	if root == nil {
-		return false
-	}
-	snapshot := w.server.snapshot()
-	var index workspaceIndex
-	w.graph = newWorkspaceGraph(index.inputs(w.ctx, "", root, snapshot.files, snapshot.ambiguous))
-	return true
+	w.graph = w.server.forwardWorkspace(w.ctx, w.entry)
+	return w.graph != nil
 }
 
 func (w *completionWorkspace) close() {
 	if w.graph != nil {
-		w.graph.root.Close()
+		w.graph.close()
 	}
 }
 
-func (w *completionWorkspace) importScope(imp *interfaces.ImportData) (variables, functions, classes []string) {
+func (w *completionWorkspace) importScope(imp *interfaces.ImportData, classDocs bool) analysis.CompletionImportExports {
 	const untitled = "/untitled.mcl"
+	analyze := func(snapshot *analysis.WorkspaceSnapshot, entry, metadataPath string) analysis.CompletionImportExports {
+		if classDocs {
+			return snapshot.CompletionImportScopeWithClasses(w.ctx, entry, metadataPath, imp.Name)
+		}
+		var exports analysis.CompletionImportExports
+		exports.Variables, exports.Functions, exports.Classes = snapshot.CompletionImportScope(w.ctx, entry, metadataPath, imp.Name)
+		return exports
+	}
 	// Native modules can be completed in untitled documents and never touch
 	// the filesystem, even if a workspace is open.
-	if imp.IsSystem {
-		return analysis.NewWorkspaceSnapshot("/", nil, nil).CompletionImportScope(w.ctx, untitled, "", imp.Name)
-	}
-	if w.entry == "" {
-		return nil, nil, nil
+	if imp.IsSystem && (w.entry == "" || nativeCatalog().modules[imp.Name] != nil || !strings.ContainsRune(imp.Name, '/')) {
+		return analyze(analysis.NewWorkspaceSnapshot("/", nil, nil), untitled, "")
 	}
 	if !w.open() {
-		snapshot := w.server.snapshot()
-		metadataPath, _ := w.metadata("/", func(name string) *interfaces.Metadata {
-			if text, open := snapshot.files[name]; open {
-				metadata, _ := interfaces.ParseMetadata(strings.NewReader(text))
-				return metadata
-			}
-			return nil
-		})
-		return analysis.NewWorkspaceSnapshot("/", snapshot.files, snapshot.ambiguous).CompletionImportScope(w.ctx, w.entry, metadataPath, imp.Name)
+		return analysis.CompletionImportExports{}
 	}
 	g := w.graph
-	root := g.rootPath
-	metadataPath, metadata := w.metadata(root, func(name string) *interfaces.Metadata {
+	metadataPath, metadata := w.metadata(g.boundary(w.entry), func(name string) *interfaces.Metadata {
 		if source := g.read(name); source != nil {
 			return source.metadata
 		}
@@ -117,7 +104,13 @@ func (w *completionWorkspace) importScope(imp *interfaces.ImportData) (variables
 	if filename := g.importInput(base, metadata, imp); filename != "" {
 		g.visit(filename, parent, 0)
 	}
-	return analysis.NewWorkspaceSnapshot(root, g.sources, g.blocked).CompletionImportScope(w.ctx, w.entry, metadataPath, imp.Name)
+	return analyze(g.compiler(), w.entry, metadataPath)
+}
+
+func (w *completionWorkspace) importClass(imp *interfaces.ImportData, name string) (analysis.CompletionClassDeclaration, bool) {
+	exports := w.importScope(imp, true)
+	declaration, ok := exports.ClassDeclarations[name]
+	return declaration, ok
 }
 
 func (w *completionWorkspace) metadata(root string, read func(string) *interfaces.Metadata) (string, *interfaces.Metadata) {
@@ -135,27 +128,8 @@ func (w *completionWorkspace) metadata(root string, read func(string) *interface
 	}
 }
 
-var completionSystemModules = sync.OnceValue(func() map[string]bool {
-	modules := make(map[string]bool)
-	add := func(name string) {
-		if i := strings.LastIndex(name, interfaces.ModuleSep); i > 0 {
-			modules[name[:i]] = true
-		}
-	}
-	for name := range funcs.Map() {
-		add(name)
-	}
-	assets, _ := core.AssetNames()
-	for _, asset := range assets {
-		if name, ok := strings.CutPrefix(path.Dir(asset), funcs.CoreDir); ok {
-			modules[name] = true
-		}
-	}
-	return modules
-})
-
 func (w *completionWorkspace) importPaths(o *completionItems) {
-	add := func(name string, kind int, detail string) {
+	add := func(name string, kind int, detail string, docs ...docTarget) {
 		if !strings.HasPrefix(name, o.context.Prefix) || strings.ContainsAny(name, "\"\r\n") {
 			return
 		}
@@ -165,16 +139,22 @@ func (w *completionWorkspace) importPaths(o *completionItems) {
 		} else if o.context.ImportUnclosed {
 			insertion += "\""
 		}
-		o.add(name, name, insertion, kind, detail)
+		o.add(name, name, insertion, kind, detail, docs...)
 	}
-	for name := range completionSystemModules() {
-		add(name, completionModule, "standard library module")
+	for name := range nativeCatalog().modules {
+		if strings.HasPrefix(name, o.context.Prefix) {
+			add(name, completionModule, "standard library module", docTarget{Module: nativeCatalog().module(name)})
+		}
 	}
 	prefix := o.context.Prefix
 	if w.entry == "" || strings.ContainsAny(prefix, ":\\") || path.IsAbs(prefix) {
 		return
 	}
 	base := filepath.Dir(w.entry)
+	if !w.open() || !w.graph.imports.AllowsRelative(base, prefix) {
+		return
+	}
+	g := w.graph
 	dir := filepath.Join(base, path.Dir(prefix))
 	if strings.HasSuffix(prefix, "/") {
 		dir = filepath.Join(base, prefix)
@@ -184,7 +164,7 @@ func (w *completionWorkspace) importPaths(o *completionItems) {
 			return
 		}
 		relative, err := filepath.Rel(base, name)
-		if err != nil {
+		if err != nil || !g.imports.AllowsRelative(base, relative) {
 			return
 		}
 		kind, detail := completionFile, "MCL source file"
@@ -198,34 +178,25 @@ func (w *completionWorkspace) importPaths(o *completionItems) {
 			add(relative, kind, detail)
 		}
 	}
-	snapshot := w.server.snapshot()
-	if w.open() {
-		g := w.graph
-		root := g.rootPath
-		if dir != root && !workspacePathWithin(root, dir) {
-			return
-		}
-		var handle *os.File
-		if dir == root {
-			handle, _ = g.root.Open(".")
-		} else if info, err := g.stat(dir); err == nil && info.IsDir() {
-			handle, _ = g.root.Open(g.relative(dir))
-		}
-		if handle != nil {
-			defer handle.Close()
-			entries, _ := handle.ReadDir(workspaceMaxScanEntries)
-			for _, entry := range entries {
+	root := g.imports.Boundary(dir)
+	if disk, err := g.disk(root); err == nil {
+		remaining := workspaceMaxScanEntries
+		info, err := g.stat(dir)
+		if dir == root || err == nil && info.IsDir() {
+			g.walkDirectory(disk, root, dir, info, &remaining, func(name string, entry fs.DirEntry) {
 				if entry.Type().IsRegular() || entry.IsDir() {
-					local(filepath.Join(dir, entry.Name()), entry.IsDir())
+					local(name, entry.IsDir())
 				}
-			}
+			})
 		}
 	}
-	for filename := range snapshot.files {
+	for filename := range g.overlay {
 		if filepath.Dir(filename) == dir {
-			local(filename, false)
-		} else if relative, ok := strings.CutPrefix(filename, dir+string(filepath.Separator)); ok {
-			if first, _, directory := strings.Cut(relative, string(filepath.Separator)); directory {
+			if g.read(filename) != nil {
+				local(filename, false)
+			}
+		} else if relative, ok := strings.CutPrefix(filename, workspaceRootPrefix(dir)); ok {
+			if first, _, directory := strings.Cut(relative, string(filepath.Separator)); directory && g.read(filename) != nil {
 				local(filepath.Join(dir, first), true)
 			}
 		}

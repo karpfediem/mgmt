@@ -69,19 +69,27 @@ type Span struct {
 type Reference struct {
 	Declaration Span
 	Type        string
+	// Registry is the canonical name of a native binding, or empty.
+	Registry string
+	// Embedded is true for a registry binding implemented in bundled MCL.
+	Embedded bool
 }
 
 // Result indexes written declarations and uses in a scoped source snapshot.
 type Result struct {
-	declarations map[Span]int // bare name span to token start
-	uses         map[string][]occurrence
-	sources      map[string]*source
+	declarations   map[Span]int // bare name span to token start
+	uses           map[string][]occurrence
+	sources        map[string]*source
+	namespaces     map[string][]occurrence
+	namespaceDecls map[Span]struct{}
+	systemImports  map[sourcePoint]string
 }
 
 type occurrence struct {
 	start, end int
 	reference  Reference
 	ambiguous  bool
+	scopeID    int // a compiler target with no declaration in the snapshot
 }
 
 type declaration struct {
@@ -97,9 +105,12 @@ func (r *Result) Lookup(path string, byteOffset int) (Reference, bool) {
 }
 
 func (r *Result) useAt(path string, byteOffset int) (occurrence, bool) {
-	uses := r.uses[path]
+	return occurrenceAt(r.uses[path], byteOffset, false)
+}
+
+func occurrenceAt(uses []occurrence, byteOffset int, includeEnd bool) (occurrence, bool) {
 	i := sort.Search(len(uses), func(i int) bool { return uses[i].start > byteOffset }) - 1
-	if i < 0 || byteOffset >= uses[i].end {
+	if i < 0 || byteOffset > uses[i].end || byteOffset == uses[i].end && !includeEnd {
 		return occurrence{}, false
 	}
 	return uses[i], true
@@ -219,7 +230,7 @@ func Analyze(ctx context.Context, entry string, files map[string]string) (*Resul
 	if _, ok := sources[entry]; !ok {
 		return nil, fmt.Errorf("entry %q is not in the source snapshot", entry)
 	}
-	return analyze(ctx, entry, fs, sources, "/"+interfaces.ModuleDirectory, nil, time.Time{}, withTypes)
+	return analyze(ctx, entry, fs, sources, "/"+interfaces.ModuleDirectory, nil, nil, time.Time{}, withTypes)
 }
 
 type analysisMode uint8
@@ -227,6 +238,7 @@ type analysisMode uint8
 const (
 	withTypes analysisMode = iota
 	bindingsOnly
+	documentBindings
 	diagnosticsOnly
 )
 
@@ -236,8 +248,8 @@ type frontend struct {
 	solution *unification.InvariantSolution
 }
 
-func analyze(ctx context.Context, entry string, fs engine.Fs, sources map[string]*source, modules string, timings *Timings, started time.Time, mode analysisMode) (*Result, error) {
-	compiled, err := compile(ctx, entry, fs, sources, modules, timings, started, mode)
+func analyze(ctx context.Context, entry string, fs engine.Fs, sources map[string]*source, modules string, imports *WorkspaceImports, timings *Timings, started time.Time, mode analysisMode) (*Result, error) {
+	compiled, err := compile(ctx, entry, fs, sources, modules, imports, timings, started, mode)
 	if compiled.trace == nil {
 		return nil, err
 	}
@@ -249,7 +261,7 @@ func analyze(ctx context.Context, entry string, fs engine.Fs, sources map[string
 	return result, err
 }
 
-func compile(ctx context.Context, entry string, fs engine.Fs, sources map[string]*source, modules string, timings *Timings, started time.Time, mode analysisMode) (frontend, error) {
+func compile(ctx context.Context, entry string, fs engine.Fs, sources map[string]*source, modules string, imports *WorkspaceImports, timings *Timings, started time.Time, mode analysisMode) (frontend, error) {
 	input, err := inputs.ParseFileInput(entry, fs)
 	if timings != nil {
 		timings.Input = time.Since(started)
@@ -298,6 +310,7 @@ func compile(ctx context.Context, entry string, fs engine.Fs, sources map[string
 		Imports:         root,
 		Metadata:        input.Metadata,
 		Modules:         modules,
+		ResolveImport:   imports.resolver(fs),
 		LexParser:       parse,
 		StrInterpolater: interpolate.StrInterpolate,
 		Logf:            logf,
@@ -309,6 +322,15 @@ func compile(ctx context.Context, entry string, fs engine.Fs, sources map[string
 		data.OnVariableBinding = trace.bound
 		data.OnVariableDeclaration = trace.declared
 		data.OnNamedReference = trace.named
+		data.Registry = &interfaces.RegistryObserver{
+			Binding: trace.registry.recordBinding,
+			Alias:   trace.registry.recordAlias,
+			Import:  trace.recordImport,
+		}
+		if mode == documentBindings {
+			trace.document = newDocumentTrace()
+			data.OnImportReference = trace.importReference
+		}
 	}
 	scoped, err := lang.ScopeProgram(program, data, "")
 	if timings != nil {
@@ -320,7 +342,7 @@ func compile(ctx context.Context, entry string, fs engine.Fs, sources map[string
 	if err := ctx.Err(); err != nil {
 		return frontend{}, err
 	}
-	if mode == bindingsOnly {
+	if mode == bindingsOnly || mode == documentBindings {
 		return frontend{scoped: scoped, trace: trace}, nil
 	}
 
@@ -375,6 +397,8 @@ type bindingTrace struct {
 	uses         map[interfaces.Expr]Span // only variable values contribute solved types
 	bindings     []binding
 	declarations map[interfaces.Node]declaration
+	document     *documentTrace
+	registry     registryTrace
 }
 
 func newBindingTrace(fs engine.Fs, sources map[string]*source) *bindingTrace {
@@ -475,16 +499,39 @@ func (t *bindingTrace) result(solution *unification.InvariantSolution) *Result {
 	type useGroup struct {
 		reference Reference
 		ambiguous bool
+		scopeID   int
 	}
 	groups := make(map[Span]useGroup)
+	var unwritten map[interfaces.Node]int
 	for _, binding := range t.bindings {
 		span := binding.span
 		declaration := t.declarations[binding.target].span
+		identity := t.registry.lookup(binding.target)
+		var scopeID int
+		if t.document != nil && declaration.Path == "" {
+			if unwritten == nil {
+				unwritten = make(map[interfaces.Node]int)
+			}
+			scopeID = unwritten[binding.target]
+			if scopeID == 0 {
+				scopeID = len(unwritten) + 1
+				unwritten[binding.target] = scopeID
+			}
+		}
 		group, seen := groups[span]
 		if !seen {
-			groups[span] = useGroup{reference: Reference{Declaration: declaration}}
-		} else if !group.ambiguous && group.reference.Declaration != declaration {
-			groups[span] = useGroup{ambiguous: true}
+			groups[span] = useGroup{
+				reference: Reference{Declaration: declaration, Registry: identity.name, Embedded: identity.embedded},
+				scopeID:   scopeID,
+			}
+		} else if !group.ambiguous {
+			switch {
+			case group.reference.Declaration != declaration || group.scopeID != scopeID:
+				groups[span] = useGroup{ambiguous: true}
+			case group.reference.Registry != identity.name || group.reference.Embedded != identity.embedded:
+				group.reference.Registry, group.reference.Embedded = "", false
+				groups[span] = group
+			}
 		}
 	}
 	if solution != nil {
@@ -517,9 +564,10 @@ func (t *bindingTrace) result(solution *unification.InvariantSolution) *Result {
 	}
 
 	result := &Result{
-		declarations: make(map[Span]int),
-		uses:         make(map[string][]occurrence),
-		sources:      t.sources,
+		declarations:  make(map[Span]int),
+		uses:          make(map[string][]occurrence),
+		sources:       t.sources,
+		systemImports: t.registry.imports,
 	}
 	for _, decl := range t.declarations {
 		if decl.span.Path == "" {
@@ -532,10 +580,15 @@ func (t *bindingTrace) result(solution *unification.InvariantSolution) *Result {
 		}
 	}
 	for span, group := range groups {
-		result.uses[span.Path] = append(result.uses[span.Path], occurrence{span.Start, span.End, group.reference, group.ambiguous})
+		result.uses[span.Path] = append(result.uses[span.Path], occurrence{
+			start: span.Start, end: span.End, reference: group.reference, ambiguous: group.ambiguous, scopeID: group.scopeID,
+		})
 	}
 	for _, uses := range result.uses {
 		sort.Slice(uses, func(i, j int) bool { return uses[i].start < uses[j].start })
+	}
+	if t.document != nil {
+		t.document.index(result)
 	}
 	return result
 }

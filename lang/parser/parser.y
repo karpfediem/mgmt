@@ -189,8 +189,12 @@ prog:
 	/* end of list */
 	{
 		posLast(yylex, yyDollar) // our pos
-		$$.stmt = &ast.StmtProg{
+		prog := &ast.StmtProg{
 			Body: []interfaces.Stmt{},
+		}
+		$$.stmt = prog
+		if outline := cast(yylex).outline; outline != nil && outline.root == nil {
+			outline.root = prog
 		}
 	}
 |	prog stmt NEWLINE
@@ -202,14 +206,18 @@ prog:
 		if stmt, ok := $1.stmt.(*ast.StmtProg); ok {
 			stmts := stmt.Body
 			stmts = append(stmts, $2.stmt)
-			$$.stmt = &ast.StmtProg{
+			prog := &ast.StmtProg{
 				Body: stmts,
 			}
+			$$.stmt = prog
 			// We locate against the stmt and not the trailing
 			// NEWLINE, because the lexer stores the end of a
 			// newline token as the start of the next row, and that
 			// would spill this end position onto the next line.
 			locateOnly($1, $2, $$.stmt)
+			if lp := cast(yylex); lp.outline != nil {
+				lp.outline.accept(lp.tokens, stmt, prog, $2.stmt, $3)
+			}
 		}
 	}
 // Skip over nil statements (like a newline)
@@ -1486,8 +1494,9 @@ panic:
 			funcName = funcs.PanicDebugFuncName
 		}
 		call := &ast.ExprCall{
-			Name: funcName, // the function name
-			Args: $3.exprs,
+			Name:         funcName, // the function name
+			NameTextarea: nameTextarea($1),
+			Args:         $3.exprs,
 			//Var: false, // default
 		}
 		locate(yylex, $1, yyDollar[len(yyDollar)-1], call)

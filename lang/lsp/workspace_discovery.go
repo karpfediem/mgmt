@@ -36,11 +36,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/purpleidea/mgmt/lang/analysis"
 	"github.com/purpleidea/mgmt/lang/ast"
 	"github.com/purpleidea/mgmt/lang/interfaces"
 	"github.com/purpleidea/mgmt/lang/parser"
 	langUtil "github.com/purpleidea/mgmt/lang/util"
-	"github.com/purpleidea/mgmt/util"
 )
 
 const (
@@ -52,12 +52,18 @@ const (
 // compiler. Its reverse graph selects programs; it never binds identifiers.
 type workspaceDiscovery struct {
 	root             string
+	imports          analysis.WorkspaceImports
 	entries          []string
 	sources          map[string]string
 	blocked          map[string]bool
 	byFile           map[string][]*workspaceProgram
 	incomplete       bool
+	shared           bool
 	renameIncomplete bool
+}
+
+func (d *workspaceDiscovery) compiler(files map[string]string) *analysis.WorkspaceSnapshot {
+	return analysis.NewWorkspaceSnapshotWithImports(d.root, files, d.blocked, d.imports)
 }
 
 func (d *workspaceDiscovery) entriesFor(target string) []string {
@@ -96,17 +102,45 @@ func (d *workspaceDiscovery) visitDependents(target string, visit func(*workspac
 	}
 }
 
-func (i *workspaceIndex) candidates(ctx context.Context, roots []string, overlay map[string]string, ambiguous map[string]bool, target string) *workspaceDiscovery {
+func (s *server) workspaceCandidates(ctx context.Context, snapshot *referenceSnapshot, target string) *workspaceDiscovery {
+	return s.workspace.candidates(ctx, s.roots, snapshot.files, snapshot.ambiguous, target, s.moduleRoots...)
+}
+
+func (s *server) sharedModuleSource(path string) bool {
+	return slices.ContainsFunc(s.moduleRoots, func(root string) bool { return workspacePathWithin(root, path) })
+}
+
+func (s *server) sharedWorkspaceCandidates(ctx context.Context, snapshot *referenceSnapshot, target string) *workspaceDiscovery {
+	return s.workspace.discover(ctx, s.roots, s.moduleRoots, snapshot.files, snapshot.ambiguous, target, true)
+}
+
+func (i *workspaceIndex) candidates(ctx context.Context, roots []string, overlay map[string]string, ambiguous map[string]bool, target string, moduleRoots ...string) *workspaceDiscovery {
+	return i.discover(ctx, roots, moduleRoots, overlay, ambiguous, target, slices.ContainsFunc(moduleRoots, func(root string) bool { return workspacePathWithin(root, target) }))
+}
+
+func (i *workspaceIndex) discover(ctx context.Context, roots, moduleRoots []string, overlay map[string]string, ambiguous map[string]bool, target string, shared bool) *workspaceDiscovery {
 	if ctx.Err() != nil || filepath.Ext(target) != interfaces.DotFileNameExtension {
 		return nil
 	}
 	target = filepath.Clean(target)
-	root := openDiscoveryRoot(roots, target)
-	if root == nil {
+	w := i.configuredInputs(ctx, roots, moduleRoots, overlay, ambiguous, target, false)
+	if w == nil {
 		return nil
 	}
-	defer root.Close()
-	w := i.inputs(ctx, "", root, overlay, ambiguous)
+	defer w.close()
+	scanRoots := w.imports.WorkspaceRoots
+	if shared {
+		w.addLooseOverlayRoots()
+	} else {
+		scanRoots = []string{w.rootPath}
+	}
+	consider := func(name string) bool {
+		if !shared && !workspacePathWithin(w.rootPath, name) &&
+			!slices.ContainsFunc(moduleRoots, func(root string) bool { return workspacePathWithin(root, name) }) {
+			return false
+		}
+		return workspacePathWithin(w.boundary(name), name)
+	}
 	g := newWorkspaceGraph(w)
 
 	// Always consider the query source (even when it lives in an excluded
@@ -114,25 +148,30 @@ func (i *workspaceIndex) candidates(ctx context.Context, roots []string, overlay
 	g.addEntry(target)
 	// A dependency may itself be the query, even if its module directory
 	// is not inventoried as a source of independent programs.
-	for dir := filepath.Dir(target); ; dir = filepath.Dir(dir) {
-		name := filepath.Join(dir, interfaces.MetadataFilename)
-		file := w.read(name)
-		if file != nil && file.metadata != nil && filepath.Join(dir, file.metadata.Main) == target {
-			g.addEntry(name)
-		}
-		if dir == root.Name() {
-			break
-		}
-	}
+	g.visitMetadata(target, func(entry string) bool {
+		g.addEntry(entry)
+		return true
+	})
+	sharedCovered := shared || len(w.imports.WorkspaceRoots) == 1 && w.imports.WorkspaceRoots[0] == w.rootPath
 	for name := range ambiguous {
-		if workspacePathWithin(root.Name(), name) {
+		if !workspaceSourceName(name) {
+			continue
+		}
+		if consider(name) {
 			w.renameIncomplete = true
+		} else if !shared {
+			sharedCovered = false
 		}
 	}
 	var open []string
 	for name := range overlay {
-		if name != target && workspaceSourceName(name) && workspacePathWithin(root.Name(), name) {
+		if name == target || !workspaceSourceName(name) {
+			continue
+		}
+		if consider(name) {
 			open = append(open, name)
+		} else if !shared {
+			sharedCovered = false
 		}
 	}
 	slices.Sort(open)
@@ -142,7 +181,11 @@ func (i *workspaceIndex) candidates(ctx context.Context, roots []string, overlay
 		}
 		g.addEntry(name)
 	}
-	entries := w.walk(workspaceMaxScanEntries)
+	var entries []string
+	remaining := workspaceMaxScanEntries
+	for _, root := range scanRoots {
+		entries = append(entries, w.walkFrom(root, &remaining)...)
+	}
 	slices.Sort(entries)
 	for _, name := range entries {
 		if !w.incomplete && w.read(name) == nil {
@@ -152,13 +195,74 @@ func (i *workspaceIndex) candidates(ctx context.Context, roots []string, overlay
 	}
 	i.saved, i.open = w.saved, w.open
 
-	d := &workspaceDiscovery{
-		root: root.Name(), sources: w.sources, blocked: w.blocked, byFile: g.byFile,
-		incomplete:       w.incomplete || w.oversized[target],
-		renameIncomplete: w.renameIncomplete,
+	discovery := g.discovery(target)
+	discovery.shared = sharedCovered
+	return discovery
+}
+
+func (s *server) forwardWorkspace(ctx context.Context, target string) *workspaceGraph {
+	return s.forwardWorkspaceWithIndex(ctx, &workspaceIndex{}, target)
+}
+
+func (s *server) forwardWorkspaceWithIndex(ctx context.Context, index *workspaceIndex, target string) *workspaceGraph {
+	if ctx.Err() != nil || !filepath.IsAbs(target) || !workspaceSourceName(target) {
+		return nil
 	}
-	d.entries = d.entriesFor(target)
-	return d
+	snapshot := s.snapshot()
+	w := index.configuredInputs(ctx, s.roots, s.moduleRoots, snapshot.files, snapshot.ambiguous, target, true)
+	if w == nil {
+		return nil
+	}
+	return newWorkspaceGraph(w)
+}
+
+func (i *workspaceIndex) configuredInputs(ctx context.Context, roots, moduleRoots []string, overlay map[string]string, ambiguous map[string]bool, target string, forward bool) *workspaceInputs {
+	root := openDiscoveryRoot(roots, target)
+	if root == nil {
+		root = openDiscoveryRoot(moduleRoots, target)
+	}
+	overlayRoot := ""
+	if root == nil {
+		if _, open := overlay[target]; !forward || !open {
+			return nil
+		}
+		overlayRoot = filepath.Dir(target)
+	}
+	w := i.inputs(ctx, overlayRoot, root, overlay, ambiguous)
+	w.imports.ModuleRoots = moduleRoots
+	w.imports.WorkspaceRoots = nil
+	w.imports.OverlayRoots = nil
+	for _, path := range roots {
+		if filepath.IsAbs(path) && filepath.Dir(path) != path {
+			w.imports.WorkspaceRoots = append(w.imports.WorkspaceRoots, path)
+		}
+	}
+	if forward && root == nil {
+		w.addLooseOverlayRoots()
+	}
+	return w
+}
+
+func (w *workspaceInputs) addLooseOverlayRoots() {
+	var roots []string
+	add := func(name string) {
+		if !workspaceSourceName(name) {
+			return
+		}
+		dir := filepath.Dir(name)
+		if w.imports.Boundary(dir) == "" && !slices.Contains(roots, dir) {
+			roots = append(roots, dir)
+		}
+	}
+	for name := range w.overlay {
+		add(name)
+	}
+	// A conflicting pair of loose URIs removes their source from overlay,
+	// but can still hide an importer of a shared declaration.
+	for name := range w.ambiguous {
+		add(name)
+	}
+	w.imports.OverlayRoots = roots
 }
 
 type workspaceSyntax struct {
@@ -192,7 +296,8 @@ func parseWorkspaceSyntax(name, text string) *workspaceSyntax {
 	}
 	_ = program.Apply(func(node interfaces.Node) error {
 		if statement, ok := node.(*ast.StmtImport); ok {
-			if imp, err := langUtil.ParseImportName(statement.Name); err == nil && !imp.IsSystem {
+			if imp, err := langUtil.ParseImportName(statement.Name); err == nil &&
+				(!imp.IsSystem || strings.ContainsRune(imp.Name, '/') && !completionSystemModules()[imp.Name]) {
 				file.imports = append(file.imports, imp)
 			}
 		}
@@ -216,8 +321,7 @@ type workspaceProgram struct {
 
 type workspaceGraph struct {
 	*workspaceInputs
-	modules string
-	states  map[workspaceProgramKey]*workspaceProgram
+	states map[workspaceProgramKey]*workspaceProgram
 	active  map[string]bool
 	byFile  map[string][]*workspaceProgram
 	plain   interfaces.Metadata // single-file input: no implicit module path
@@ -226,10 +330,49 @@ type workspaceGraph struct {
 func newWorkspaceGraph(w *workspaceInputs) *workspaceGraph {
 	return &workspaceGraph{
 		workspaceInputs: w,
-		modules:         filepath.Join(w.rootPath, interfaces.ModuleDirectory) + string(filepath.Separator),
 		states:          make(map[workspaceProgramKey]*workspaceProgram),
 		active:          make(map[string]bool),
 		byFile:          make(map[string][]*workspaceProgram),
+	}
+}
+
+func (g *workspaceGraph) compiler() *analysis.WorkspaceSnapshot {
+	return analysis.NewWorkspaceSnapshotWithImports(g.rootPath, g.sources, g.blocked, g.imports)
+}
+
+func (g *workspaceGraph) discovery(target string) *workspaceDiscovery {
+	d := &workspaceDiscovery{
+		root: g.rootPath, imports: g.imports, sources: g.sources, blocked: g.blocked, byFile: g.byFile,
+		incomplete:       g.incomplete || g.oversized[target],
+		renameIncomplete: g.renameIncomplete,
+	}
+	d.entries = d.entriesFor(target)
+	return d
+}
+
+func (g *workspaceGraph) metadataEntry(source string) string {
+	entry := source
+	g.visitMetadata(source, func(name string) bool {
+		entry = name
+		return false
+	})
+	return entry
+}
+
+func (g *workspaceGraph) visitMetadata(source string, visit func(string) bool) {
+	if filepath.Ext(source) != interfaces.DotFileNameExtension {
+		return
+	}
+	boundary := g.boundary(source)
+	for dir := filepath.Dir(source); dir != "" && boundary != ""; dir = filepath.Dir(dir) {
+		name := filepath.Join(dir, interfaces.MetadataFilename)
+		if file := g.read(name); file != nil && file.metadata != nil &&
+			filepath.Join(dir, file.metadata.Main) == source && !visit(name) {
+			return
+		}
+		if dir == boundary || filepath.Dir(dir) == dir {
+			break
+		}
 	}
 }
 
@@ -315,37 +458,11 @@ func (g *workspaceGraph) visit(input string, parent *interfaces.Metadata, depth 
 }
 
 func (g *workspaceGraph) importInput(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData) string {
-	if imp.IsLocal {
-		// Match the compiler's local path and directory-input rules. The
-		// default main filename is consulted only for a real directory import.
-		name := filepath.Clean(base + util.Dirname(metadata.Main) + imp.Path)
-		if imp.IsFile {
-			return name
-		}
-		entry := filepath.Join(name, interfaces.MetadataFilename)
-		if g.read(entry) != nil || g.blocked[entry] {
-			return entry
-		}
-		return filepath.Join(name, interfaces.MainFilename)
-	}
-
-	// The compiler also resolves remote imports from already-present local
-	// module paths. Discovery uses the same search order and never downloads.
-	if !ast.RequireStrictModulePath {
-		paths, err := interfaces.FindModulesPathList(metadata, base, g.modules)
-		if err != nil {
-			return ""
-		}
-		for _, path := range paths {
-			entry := filepath.Clean(path + imp.Path + interfaces.MetadataFilename)
-			if g.read(entry) != nil || g.blocked[entry] {
-				return entry
-			}
-		}
-	}
-	path, err := interfaces.FindModulesPath(metadata, base, g.modules)
+	name, err := g.imports.Resolve(base, metadata, imp, func(candidate string) bool {
+		return g.read(candidate) != nil || g.blocked[candidate]
+	})
 	if err != nil {
 		return ""
 	}
-	return filepath.Clean(path + imp.Path + interfaces.MetadataFilename)
+	return name
 }

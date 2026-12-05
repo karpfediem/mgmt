@@ -291,19 +291,26 @@ func FindModulesPath(metadata *Metadata, base, modules string) (string, error) {
 // locations are valid, so that you can search through them to see if there is
 // downloaded code available.
 func FindModulesPathList(metadata *Metadata, base, modules string) ([]string, error) {
-	found := []string{}
-	ret := func(s []string) ([]string, error) { // return helper function
-		// don't return an empty list without an error!!!
-		if s == nil || len(s) == 0 {
-			return nil, fmt.Errorf("can't find any module paths")
-		}
-		return s, nil
-	}
+	return findModulesPathList(metadata, base, []string{modules}, false)
+}
+
+// FindModuleSearchPathList returns the linear module search list for callers
+// with ordered fallback directories. A bare source origin terminates the
+// metadata chain without discarding module paths already found in it.
+func FindModuleSearchPathList(metadata *Metadata, base string, fallback []string) ([]string, error) {
+	return findModulesPathList(metadata, base, fallback, true)
+}
+
+func findModulesPathList(metadata *Metadata, base string, fallback []string, keepPaths bool) ([]string, error) {
+	var found []string
 	m := metadata // start
 	b := base     // absolute base path current metadata file is in
 	for m != nil {
 		if m.metadataPath == "" { // a top-level module might be empty!
-			return ret([]string{modules}) // so return this, there's nothing else!
+			if !keepPaths {
+				return fallback, nil // preserve the runtime's established order
+			}
+			break
 		}
 		if m.metadataPath != b { // these should be the same if no bugs!
 			return nil, fmt.Errorf("metadata inconsistency: `%s` != `%s`", m.metadataPath, b)
@@ -330,7 +337,8 @@ func FindModulesPathList(metadata *Metadata, base, modules string) ([]string, er
 			b = m.metadataPath // get new parent path
 		}
 	}
-	// add the global path to everything we've found...
-	found = append(found, modules) // often comes from an ENV or a default
-	return ret(found)
+	if len(found) == 0 && len(fallback) == 0 {
+		return nil, fmt.Errorf("can't find any module paths")
+	}
+	return append(found, fallback...), nil
 }

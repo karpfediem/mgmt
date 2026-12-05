@@ -107,6 +107,16 @@ func (obj *GAPI) ServeLSP(ctx context.Context, version string, in io.Reader, out
 	return lsp.Serve(ctx, version, in, out)
 }
 
+// CompleteLSP provides one-shot stdin completion through the lang frontend.
+func (obj *GAPI) CompleteLSP(ctx context.Context, uri, rootPath string, moduleRoots []string, line, character int, in io.Reader, out io.Writer) error {
+	return lsp.CompleteCLI(ctx, uri, rootPath, moduleRoots, line, character, in, out)
+}
+
+// ValidateLSP reports one-shot editor diagnostics through the lang frontend.
+func (obj *GAPI) ValidateLSP(ctx context.Context, path, rootPath string, moduleRoots []string, jsonOutput bool, out io.Writer) (bool, error) {
+	return lsp.ValidateCLI(ctx, path, rootPath, moduleRoots, jsonOutput, out)
+}
+
 // Cli takes an *Info struct, and returns our deploy if activated, and if there
 // are any validation problems, you should return an error. If there is no
 // deploy, then you should return a nil deploy and a nil error. This is passed

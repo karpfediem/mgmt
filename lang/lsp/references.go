@@ -41,7 +41,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/purpleidea/mgmt/lang/analysis"
-	"github.com/purpleidea/mgmt/lang/ast"
 	"github.com/purpleidea/mgmt/lang/interfaces"
 	"github.com/purpleidea/mgmt/lang/parser"
 )
@@ -186,23 +185,40 @@ func (s *server) referenceRequest(ctx context.Context, method string, id, params
 }
 
 func (s *server) reference(ctx context.Context, method, uri string, pos position, includeDeclaration bool) (any, *responseError) {
+	doc, open := s.documents[uri]
+	isHover := method == "textDocument/hover"
 	filename := documentPath(uri)
+	documents := hoverDocumentation{format: s.hoverFormat}
 	if filename == "" {
+		if isHover && open {
+			if offset, ok := offsetAt(doc.text, pos); ok {
+				const untitled = "/untitled.mcl"
+				checked, _ := analysis.Analyze(ctx, untitled, map[string]string{untitled: doc.text})
+				var ref analysis.Reference
+				if checked != nil {
+					ref, _ = checked.Lookup(untitled, offset)
+				}
+				return documents.hover(doc.text, offset, checked, untitled, ref), nil
+			}
+		}
 		return nil, nil
 	}
 	snapshot := s.snapshot()
 	if snapshot.ambiguous[filename] {
 		return nil, nil
 	}
-	doc, open := s.documents[uri]
-	isHover := method == "textDocument/hover"
 	if isHover && open {
-		if result := resourceMetaHover(doc.text, doc.metaFields, pos); result != nil {
+		if result := resourceMetaHover(doc.text, doc.metaFields, pos, s.hoverFormat); result != nil {
 			return result, nil
 		}
 	}
-	if len(s.roots) != 0 {
-		workspace := s.workspace.candidates(ctx, s.roots, snapshot.files, snapshot.ambiguous, filename)
+	if isHover {
+		imports := completionWorkspace{ctx: ctx, server: s, entry: filename}
+		defer imports.close()
+		documents.importClass = imports.importClass
+	}
+	if len(s.roots) != 0 || len(s.moduleRoots) != 0 {
+		workspace := s.workspaceCandidates(ctx, snapshot, filename)
 		if workspace != nil {
 			if workspace.incomplete {
 				return nil, &responseError{Code: codeRequestFailed, Message: "Workspace analysis limit exceeded"}
@@ -210,16 +226,27 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 			if isHover && !open {
 				if text, found := workspace.sources[filename]; found {
 					_, metaFields, _ := parseDocument(text, false)
-					if result := resourceMetaHover(text, metaFields, pos); result != nil {
+					if result := resourceMetaHover(text, metaFields, pos, s.hoverFormat); result != nil {
 						return result, nil
 					}
 				}
 			}
-			return workspaceReference(ctx, workspace, method, filename, pos, includeDeclaration), nil
+			return s.workspaceReference(ctx, snapshot, workspace, method, filename, pos, includeDeclaration, documents)
 		}
 	}
 	if snapshot.uris[filename] != uri {
 		return nil, nil
+	}
+	if len(s.moduleRoots) != 0 {
+		if g := s.forwardWorkspace(ctx, filename); g != nil {
+			defer g.close()
+			g.addEntry(g.metadataEntry(filename))
+			view := g.discovery(filename)
+			if view.incomplete {
+				return nil, &responseError{Code: codeRequestFailed, Message: "Workspace analysis limit exceeded"}
+			}
+			return s.workspaceReference(ctx, snapshot, view, method, filename, pos, includeDeclaration, documents)
+		}
 	}
 	offset, ok := offsetAt(doc.text, pos)
 	if !ok {
@@ -235,10 +262,27 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 		result, _ = analysis.Analyze(ctx, filename, snapshot.openMCL())
 		snapshot.results[filename] = result
 	}
-	return openReferenceAt(result, snapshot, method, filename, offset, includeDeclaration), nil
+	return openReferenceAt(ctx, result, snapshot, method, filename, offset, includeDeclaration, documents), nil
 }
 
-func workspaceReference(ctx context.Context, workspace *workspaceDiscovery, method, filename string, pos position, includeDeclaration bool) any {
+func (s *server) workspaceReference(ctx context.Context, snapshot *referenceSnapshot, workspace *workspaceDiscovery, method, filename string, pos position, includeDeclaration bool, documents hoverDocumentation) (any, *responseError) {
+	var failure *responseError
+	expand := func(path string) *workspaceDiscovery {
+		if workspace.shared || !s.sharedModuleSource(path) {
+			return nil
+		}
+		shared := s.workspaceCandidates(ctx, snapshot, path)
+		if shared != nil && shared.incomplete {
+			failure = &responseError{Code: codeRequestFailed, Message: "Workspace analysis limit exceeded"}
+			return nil
+		}
+		return shared
+	}
+	result := workspaceReference(ctx, workspace, method, filename, pos, includeDeclaration, documents, expand)
+	return result, failure
+}
+
+func workspaceReference(ctx context.Context, workspace *workspaceDiscovery, method, filename string, pos position, includeDeclaration bool, documents hoverDocumentation, expand func(string) *workspaceDiscovery) any {
 	text, found := workspace.sources[filename]
 	if !found {
 		return nil
@@ -247,11 +291,15 @@ func workspaceReference(ctx context.Context, workspace *workspaceDiscovery, meth
 	if !ok {
 		return nil
 	}
-	compiler := analysis.NewWorkspaceSnapshot(workspace.root, workspace.sources, workspace.blocked)
+	compiler := workspace.compiler(workspace.sources)
 	isReferences := method == "textDocument/references"
 	isHover := method == "textDocument/hover"
 	var target analysis.Span
+	var registry string
+	var embedded bool
 	var typ string
+	var typeConflict bool
+	var checked *analysis.Result
 	var indexed bool
 	var pending []*analysis.Result
 	var spans map[analysis.Span]struct{}
@@ -281,10 +329,19 @@ func workspaceReference(ctx context.Context, workspace *workspaceDiscovery, meth
 			var ref analysis.Reference
 			ref, ok = result.Lookup(filename, offset)
 			current = ref.Declaration
-			if isHover && ref.Type != "" {
-				if typ != "" && typ != ref.Type {
-					return nil // different callers inferred different types
+			if ok {
+				if indexed && (registry != ref.Registry || embedded != ref.Embedded) {
+					return nil // the same occurrence does not have one registry origin
 				}
+				registry, embedded = ref.Registry, ref.Embedded
+				checked = result
+			} else if checked == nil {
+				if _, containsSource := result.Source(filename); containsSource {
+					checked = result
+				}
+			}
+			if isHover && ref.Type != "" {
+				typeConflict = typeConflict || typ != "" && typ != ref.Type
 				typ = ref.Type
 			}
 		}
@@ -303,9 +360,17 @@ func workspaceReference(ctx context.Context, workspace *workspaceDiscovery, meth
 		}
 	}
 	if isHover {
-		return typeHover(typ)
+		if typeConflict {
+			typ = "" // different callers inferred different types
+		}
+		return documents.hover(text, offset, checked, filename, analysis.Reference{Declaration: target, Type: typ})
 	}
 	if target.Path == "" {
+		if !isReferences {
+			if root := goDefinitionRoot(); root != "" {
+				return goCatalogDefinition(ctx, root, docTargetAt(text, offset, checked, filename))
+			}
+		}
 		return nil
 	}
 	if !isReferences {
@@ -318,10 +383,16 @@ func workspaceReference(ctx context.Context, workspace *workspaceDiscovery, meth
 	for _, result := range pending {
 		collect(result)
 	}
+	var expanded *workspaceDiscovery
 	if target.Path != filename {
 		// The queried file may be just one of several independent programs
 		// using this declaration. Search from the declaration, not just the use.
-		for _, entry := range workspace.entriesFor(target.Path) {
+		entryView := workspace
+		if expanded = expand(target.Path); expanded != nil {
+			entryView = expanded
+			compiler = expanded.compiler(expanded.sources)
+		}
+		for _, entry := range entryView.entriesFor(target.Path) {
 			if seen[entry] {
 				continue
 			}
@@ -344,6 +415,11 @@ func workspaceReference(ctx context.Context, workspace *workspaceDiscovery, meth
 		return cmp.Compare(a.End, b.End)
 	})
 	return referenceLocations(ordered, func(path string) (string, string) {
+		if expanded != nil {
+			if uri, text := workspaceSource(expanded, path); uri != "" {
+				return uri, text
+			}
+		}
 		return workspaceSource(workspace, path)
 	})
 }
@@ -356,30 +432,35 @@ func workspaceSource(workspace *workspaceDiscovery, filename string) (string, st
 	return (&url.URL{Scheme: "file", Path: filename}).String(), text
 }
 
-func openReferenceAt(result *analysis.Result, snapshot *referenceSnapshot, method, filename string, offset int, includeDeclaration bool) any {
-	if result == nil {
-		return nil
-	}
+func openReferenceAt(ctx context.Context, result *analysis.Result, snapshot *referenceSnapshot, method, filename string, offset int, includeDeclaration bool, documents hoverDocumentation) any {
 	source := func(path string) (string, string) {
 		return snapshot.uris[path], snapshot.files[path]
 	}
 	if method == "textDocument/references" {
+		if result == nil {
+			return nil
+		}
 		spans := result.References(filename, offset, includeDeclaration)
 		return referenceLocations(spans, source)
 	}
-	ref, found := result.Lookup(filename, offset)
-	if !found {
-		return nil
+	var ref analysis.Reference
+	if result != nil {
+		ref, _ = result.Lookup(filename, offset)
 	}
+	text := snapshot.files[filename]
 	if method == "textDocument/hover" {
-		return typeHover(ref.Type)
+		return documents.hover(text, offset, result, filename, ref)
 	}
-	span := ref.Declaration
-	uri, text := source(span.Path)
-	if uri == "" {
+	if span := ref.Declaration; span.Path != "" {
+		if uri, sourceText := source(span.Path); uri != "" {
+			return locationAt(uri, sourceText, span, 0, position{})
+		}
 		return nil
 	}
-	return locationAt(uri, text, span, 0, position{})
+	if root := goDefinitionRoot(); root != "" {
+		return goCatalogDefinition(ctx, root, docTargetAt(text, offset, result, filename))
+	}
+	return nil
 }
 
 func referenceLocations(spans []analysis.Span, source func(string) (string, string)) []location {
@@ -404,14 +485,7 @@ func referenceLocations(spans []analysis.Span, source func(string) (string, stri
 	return locations
 }
 
-func typeHover(typ string) any {
-	if typ == "" {
-		return nil
-	}
-	return hover{Contents: markupContent{Kind: "plaintext", Value: typ}}
-}
-
-func resourceMetaHover(text string, fields []parser.ResourceMetaSpan, pos position) *hover {
+func resourceMetaHover(text string, fields []parser.ResourceMetaSpan, pos position, format string) *hover {
 	if len(fields) == 0 {
 		return nil
 	}
@@ -431,23 +505,13 @@ func resourceMetaHover(text string, fields []parser.ResourceMetaSpan, pos positi
 	if offset < start || offset >= end {
 		return nil
 	}
-	name := strings.ToLower(field.Property)
-	typ := ast.ResourceMetaType().Map[name]
-	if typ == nil {
+	entry := nativeCatalog().meta(strings.ToLower(field.Property))
+	if entry == nil {
 		return nil
 	}
-	// Meta identifiers are ASCII, so these short byte deltas are also
-	// UTF-16 column deltas even when the line contains Unicode.
-	return &hover{
-		Contents: markupContent{
-			Kind:  "markdown",
-			Value: "```mcl\nMeta:" + name + "\n```\n\n**Kind:** Resource meta-parameter\n\n**Type:** `" + typ.String() + "`",
-		},
-		Range: &sourceRange{
-			Start: position{pos.Line, pos.Character + start - offset},
-			End:   position{pos.Line, pos.Character + end - offset},
-		},
-	}
+	card := (docTarget{Field: entry}).card(format)
+	result := card.result(text, docSpan{start, end})
+	return &result
 }
 
 func locationAt(uri, text string, span analysis.Span, previous int, pos position) location {

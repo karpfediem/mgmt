@@ -13,6 +13,8 @@ tmp/
 # crossbuild artifacts
 /build/mgmt-*
 /build/.stamp
+/build/.documentation-catalog.stamp
+/lang/lsp/documentation_catalog.json
 mgmt.iml
 /rpmbuild/
 /releases/

@@ -2516,7 +2516,7 @@ func TestLexParseNameTextarea(t *testing.T) {
 		{"anonymous call", "$answer = func() { 1 }()", "", ""},
 		{"operator desugaring", "$answer = 1 + 2", "", ""},
 		{"lookup desugaring", "$answer = [1][0]", "", ""},
-		{"panic desugaring", `panic("reason", true)`, "", ""},
+		{"lowered panic call", "", "panic", `(false, "reason")`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.desc, func(t *testing.T) {

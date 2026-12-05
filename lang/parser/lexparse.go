@@ -100,6 +100,7 @@ type lexParseAST struct {
 	holes      []TokenSpan
 	completion *completionCapture
 	metaFields *resourceMetaCollector
+	outline    *outlineCollector
 
 	// The first syntax error ends an ordinary parse. Remember the same
 	// error in editor mode, where yacc resumes at a statement boundary.
@@ -143,6 +144,15 @@ func LexParseWithSemanticTokens(source string) (interfaces.Stmt, []TokenSpan, er
 	return lp.ast, spans, nil
 }
 
+// LexParseEditorAST returns the program after recovering at statement
+// boundaries. It can omit malformed statements and must never be compiled
+// as a substitute for the original source.
+func LexParseEditorAST(source string) interfaces.Stmt {
+	lp := &lexParseAST{tokens: &tokenCollector{source: source}}
+	_ = runLexParse(editorInput(source), lp)
+	return lp.ast
+}
+
 // LexParseEditorSpans collects parsed resource meta fields and, when requested,
 // semantic tokens in the same pass used to check the document's syntax.
 func LexParseEditorSpans(source string, semantic bool) ([]TokenSpan, []ResourceMetaSpan, error) {
@@ -174,9 +184,9 @@ func runLexParse(input io.Reader, lp *lexParseAST) error {
 	if len(lexer.stack) != 0 {
 		// Nex pops the outer frame when Lex consumes EOF. If yyParse
 		// stopped earlier, the scanner still needs a receiver for EOF.
-		// Editor mode uses the remaining lexical tokens; an ordinary
-		// parse cancels the scanner. Neither changes the reported error.
-		if lp.tokens == nil {
+		// Semantic tokens use the remaining lexical tokens; other parses
+		// cancel the scanner. Neither changes the reported error.
+		if lp.tokens == nil || lp.outline != nil {
 			lexer.Stop()
 		}
 		var ignored yySymType

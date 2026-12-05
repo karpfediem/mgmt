@@ -30,7 +30,8 @@ buildGoModule (finalAttrs: {
   '';
 
   preBuild = ''
-    make lang resources funcgen
+    # Use the same backend tags as buildGoModule for the embedded LSP docs.
+    make lang resources funcgen GOTAGS=
   '';
 
   buildInputs = [

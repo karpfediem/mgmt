@@ -232,6 +232,10 @@ type Data struct {
 	// the runtime fs.
 	Modules string
 
+	// ResolveImport optionally resolves local and remote imports against a
+	// caller's confined static workspace rather than the runtime paths.
+	ResolveImport func(base string, metadata *Metadata, info *ImportData) (string, error)
+
 	// Downloader is the interface that must be fulfilled to download
 	// modules. If a missing import is found, and this is not nil, then it
 	// will be run once in an attempt to get the missing module before it
@@ -262,6 +266,13 @@ type Data struct {
 	// or the name in a call or include. The target is the node in scope
 	// before any per-use copy; a call through $f selects a variable target.
 	OnNamedReference func(target Node, name *Textarea, declaration bool)
+
+	// OnImportReference observes a scoped import namespace. A nil use
+	// marks the import statement itself, rather than a qualified use.
+	OnImportReference func(origin *ImportOrigin, use *Textarea)
+
+	// Registry observes the identities of native bindings and import choices.
+	Registry *RegistryObserver
 
 	// StaticOnly prevents speculative function calls during compilation.
 	StaticOnly bool
@@ -306,6 +317,17 @@ func (obj *Data) SourceFile() *SourceFile {
 	}
 }
 
+// RegistryObserver receives compiler-selected native symbol provenance.
+// Binding associates the exact scoped target with its canonical registry name.
+// Alias records a class instantiation exposed under an include alias, before
+// the original class is necessarily registered. Import reports the result of
+// a successful import; native is false for resolver and filesystem modules.
+type RegistryObserver struct {
+	Binding func(target Node, name string, embedded bool)
+	Alias   func(target, original Node)
+	Import  func(location *Textarea, name string, native bool)
+}
+
 // Scope represents a mapping between a variables identifier and the
 // corresponding expression it is bound to. Local scopes in this language exist
 // and are formed by nesting within if statements. Child scopes can shadow
@@ -336,7 +358,8 @@ type Scope struct {
 	// loop.
 	Iterated bool
 
-	Chain []Node // chain of previously seen node's
+	Chain         []Node // chain of previously seen node's
+	importOrigins *importOriginScope
 }
 
 // EmptyScope returns the zero, empty value for the scope, with all the internal
@@ -380,12 +403,51 @@ func (obj *Scope) Copy() *Scope {
 	}
 
 	return &Scope{
-		Variables: variables,
-		Functions: functions,
-		Classes:   classes,
-		Iterated:  iterated,
-		Chain:     chain,
+		Variables:     variables,
+		Functions:     functions,
+		Classes:       classes,
+		Iterated:      iterated,
+		Chain:         chain,
+		importOrigins: obj.importOrigins,
 	}
+}
+
+// ImportOrigin identifies the import statement that supplied a scoped name.
+type ImportOrigin struct {
+	Alias    string
+	Explicit bool
+	Location *Textarea
+}
+
+// ImportedName includes the target so provenance follows the actual binding,
+// even when a nested scope imports some names under the same prefix.
+type ImportedName struct {
+	Name   string
+	Target Node
+}
+
+type importOriginScope struct {
+	names  map[ImportedName]*ImportOrigin
+	parent *importOriginScope
+}
+
+// AddImportOrigins adds the resolved imports of one lexical scope. The map is
+// thereafter immutable and shared across copies of the Scope.
+func (obj *Scope) AddImportOrigins(names map[ImportedName]*ImportOrigin) {
+	if len(names) != 0 {
+		obj.importOrigins = &importOriginScope{names: names, parent: obj.importOrigins}
+	}
+}
+
+// ImportOrigin finds the namespace of an already resolved qualified name.
+func (obj *Scope) ImportOrigin(name string, target Node) *ImportOrigin {
+	key := ImportedName{Name: name, Target: target}
+	for scope := obj.importOrigins; scope != nil; scope = scope.parent {
+		if origin := scope.names[key]; origin != nil {
+			return origin
+		}
+	}
+	return nil
 }
 
 // Merge takes an existing scope and merges a scope on top of it. If any

@@ -68,7 +68,7 @@ func (s *WorkspaceSnapshot) Diagnostics(ctx context.Context, entry string) []Dia
 		return nil
 	}
 	fs := util.NewIOFs(workspace)
-	frontend, err := compile(ctx, entry, fs, workspace.sources, workspace.modulesPath(), nil, time.Time{}, diagnosticsOnly)
+	frontend, err := compile(ctx, entry, fs, workspace.sources, workspace.modulesPath(), workspace.imports, nil, time.Time{}, diagnosticsOnly)
 	var warnings []error
 	if err == nil {
 		warnings, err = ast.CheckStaticTypes(ctx, frontend.scoped)

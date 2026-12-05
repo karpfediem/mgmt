@@ -87,6 +87,7 @@ type WorkspaceSnapshot struct {
 	files   map[string]string
 	blocked map[string]bool
 	dirs    map[string]struct{}
+	imports *WorkspaceImports
 }
 
 // NewWorkspaceSnapshot uses already captured .mcl and metadata.yaml inputs;
@@ -94,7 +95,18 @@ type WorkspaceSnapshot struct {
 // absolute paths. Blocked inputs exist but cannot be opened, so a resolver
 // does not mistake them for missing files. The maps must remain immutable.
 func NewWorkspaceSnapshot(root string, files map[string]string, blocked map[string]bool) *WorkspaceSnapshot {
-	snapshot := &WorkspaceSnapshot{root: root, files: files, blocked: blocked, dirs: make(map[string]struct{})}
+	return newWorkspaceSnapshot(root, files, blocked, nil)
+}
+
+// NewWorkspaceSnapshotWithImports compiles an already confined view of the
+// workspace and its authorized module roots. No host files are opened: the
+// caller supplies all captured inputs, including blocked paths.
+func NewWorkspaceSnapshotWithImports(root string, files map[string]string, blocked map[string]bool, imports WorkspaceImports) *WorkspaceSnapshot {
+	return newWorkspaceSnapshot(root, files, blocked, &imports)
+}
+
+func newWorkspaceSnapshot(root string, files map[string]string, blocked map[string]bool, imports *WorkspaceImports) *WorkspaceSnapshot {
+	snapshot := &WorkspaceSnapshot{root: root, files: files, blocked: blocked, dirs: make(map[string]struct{}), imports: imports}
 	for path := range files {
 		addWorkspaceDirs(snapshot.dirs, root, path)
 	}
@@ -140,6 +152,7 @@ func (s *WorkspaceSnapshot) workspace(entry string) (*workspaceFS, error) {
 		overlays: s.files,
 		blocked:  s.blocked,
 		dirs:     s.dirs,
+		imports:  s.imports,
 		sources:  make(map[string]*source),
 	}, nil
 }
@@ -149,7 +162,7 @@ func (w *workspaceFS) modulesPath() string {
 }
 
 func (w *workspaceFS) analyze(ctx context.Context, entry string, timings *Timings, started time.Time, mode analysisMode) (*Result, error) {
-	return analyze(ctx, entry, util.NewIOFs(w), w.sources, w.modulesPath(), timings, started, mode)
+	return analyze(ctx, entry, util.NewIOFs(w), w.sources, w.modulesPath(), w.imports, timings, started, mode)
 }
 
 // workspaceFS adapts compiler paths (through util.NewIOFs) to one open root.
@@ -161,6 +174,7 @@ type workspaceFS struct {
 	overlays map[string]string
 	blocked  map[string]bool
 	dirs     map[string]struct{} // directories implied by captured source paths
+	imports  *WorkspaceImports
 	sources  map[string]*source  // only paths opened in this analysis
 }
 
@@ -221,6 +235,14 @@ func (w *workspaceFS) resolve(name string) (path, rel string, err error) {
 		return "", "", &fs.PathError{Op: "resolve", Path: name, Err: fs.ErrInvalid}
 	}
 	path = filepath.Join(string(filepath.Separator), name)
+	if w.imports != nil {
+		// In this view the immutable file and directory maps are the full
+		// authority. A missing input can never fall through to the host.
+		if path == w.rootPath {
+			return path, ".", nil
+		}
+		return path, name, nil
+	}
 	rel, ok := workspaceRelative(w.rootPath, path)
 	if !ok {
 		return "", "", &fs.PathError{Op: "resolve", Path: path, Err: fs.ErrPermission}

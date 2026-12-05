@@ -59,3 +59,16 @@ func (obj *StmtProg) ImportedNames(alias string) (variables, functions, classes 
 	}
 	return variables, functions, classes
 }
+
+// ImportedClassLocation returns the written declaration selected for a class
+// export. The caller must translate it using the same snapshot as the scope.
+func (obj *StmtProg) ImportedClassLocation(alias, name string) *interfaces.Textarea {
+	if obj.scope == nil {
+		return nil
+	}
+	class, _ := obj.scope.Classes[alias+interfaces.ModuleSep+name].(*StmtClass)
+	if class == nil {
+		return nil
+	}
+	return class.NameTextarea
+}

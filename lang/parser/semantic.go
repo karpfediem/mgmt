@@ -62,8 +62,8 @@ func (s *TokenSpan) classify(role, modifier string) {
 
 // semanticRole marks a terminal by its starting position.
 func semanticRole(y yyLexer, token yySymType, role, modifier string) {
-	if tokens := cast(y).tokens; tokens != nil {
-		if span := tokens.at(token.row, token.col); span != nil {
+	if lp := cast(y); lp.tokens != nil && lp.outline == nil {
+		if span := lp.tokens.at(token.row, token.col); span != nil {
 			span.classify(role, modifier)
 		}
 	}
@@ -103,10 +103,10 @@ func editorResourceMeta(y yyLexer, namespace, key yySymType) {
 // The production carries the end of that identifier, which is always ASCII.
 // Earlier components are marked as namespaces by the qualifier productions.
 func semanticName(y yyLexer, name yySymType, role, modifier string) {
-	if tokens := cast(y).tokens; tokens != nil {
-		i := tokens.atOrAfter(name.endRow, name.endCol)
+	if lp := cast(y); lp.tokens != nil && lp.outline == nil {
+		i := lp.tokens.atOrAfter(name.endRow, name.endCol)
 		if i > 0 {
-			tokens.spans[i-1].classify(role, modifier)
+			lp.tokens.spans[i-1].classify(role, modifier)
 		}
 	}
 }
@@ -116,7 +116,7 @@ func semanticName(y yyLexer, name yySymType, role, modifier string) {
 // line breaks exactly as written.
 func semanticInterpolation(y yyLexer, literal yySymType) {
 	lp := cast(y)
-	if lp.tokens == nil || strings.IndexByte(literal.str, '$') < 0 {
+	if lp.tokens == nil || lp.outline != nil || strings.IndexByte(literal.str, '$') < 0 {
 		return
 	}
 	span := lp.tokens.at(literal.row, literal.col)

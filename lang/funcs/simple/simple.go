@@ -78,6 +78,10 @@ type Scaffold struct {
 	// not an acceptable option. This function can be omitted.
 	C func(typ *types.Type) error
 
+	// Types restricts T to the listed signatures, which may themselves be
+	// polymorphic. Use this instead of C for a finite set of alternatives.
+	Types []string
+
 	// F is the implementation of the function. The input type can be
 	// determined by inspecting the values. Of note, this API does not tell
 	// the implementation what the correct return type should be. If it
@@ -115,7 +119,9 @@ func Register(name string, scaffold *Scaffold) {
 	if scaffold.T.HasVariant() {
 		panic("func contains a variant type signature")
 	}
-	// It's okay if scaffold.C is nil.
+	if len(scaffold.Types) != 0 && scaffold.C != nil {
+		panic("simple func cannot specify both Types and C")
+	}
 	if scaffold.F == nil {
 		panic("no implementation specified for simple func")
 	}
@@ -145,6 +151,11 @@ func Register(name string, scaffold *Scaffold) {
 		}
 	}
 
+	check := scaffold.C
+	if len(scaffold.Types) != 0 {
+		check = TypeMatch(scaffold.Types)
+	}
+
 	// register a copy in the main function database
 	funcs.Register(name, func() interfaces.Func {
 		return &Func{
@@ -160,7 +171,7 @@ func Register(name string, scaffold *Scaffold) {
 				// need to do AFAICT.
 				Type: scaffold.T, // .Copy(),
 			},
-			Check: scaffold.C,
+			Check: check,
 			Func:  scaffold.F,
 		}
 	})

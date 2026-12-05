@@ -73,6 +73,10 @@ type Scaffold struct {
 	// to be used. XXX: Should we extend this here?
 	M func(typ *types.Type) (interfaces.FuncSig, error)
 
+	// Implementations maps permitted signatures to their implementations.
+	// Use this instead of M to declare a finite set of alternatives.
+	Implementations map[string]interfaces.FuncSig
+
 	// D is the documentation handle for this function. We look on that
 	// struct or function for the doc string.
 	D interface{}
@@ -102,8 +106,8 @@ func Register(name string, scaffold *Scaffold) {
 	if scaffold.T.HasVariant() {
 		panic("func contains a variant type signature")
 	}
-	if scaffold.M == nil {
-		panic("no implementation specified for simple polyfunc")
+	if (scaffold.M == nil) == (len(scaffold.Implementations) == 0) {
+		panic("multi func must specify either M or Implementations")
 	}
 
 	RegisteredFuncs[name] = scaffold // store a copy for ourselves
@@ -123,6 +127,11 @@ func Register(name string, scaffold *Scaffold) {
 		}
 	}
 
+	build := scaffold.M
+	if len(scaffold.Implementations) != 0 {
+		build = TypeMatch(scaffold.Implementations)
+	}
+
 	// register a copy in the main function database
 	funcs.Register(name, func() interfaces.Func {
 		return &Func{
@@ -138,7 +147,7 @@ func Register(name string, scaffold *Scaffold) {
 				// need to do AFAICT.
 				Type: scaffold.T, // .Copy(),
 			},
-			Make: scaffold.M,
+			Make: build,
 		}
 	})
 }

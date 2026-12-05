@@ -32,6 +32,11 @@ required for running the _test_ suite.
 releases is usually supported. This is also distributed as a binary officially
 by [golang.org](https://golang.org/dl/).
 
+The normal build generates the editor's documentation index from the Go
+sources and embeds it in `mgmt`. Edit the source comment, not
+`lang/lsp/documentation_catalog.json`. The JSON is a build intermediate:
+do not commit it or distribute it alongside the executable.
+
 ### Runtime
 
 A relatively modern GNU/Linux system should be able to run `mgmt` without any

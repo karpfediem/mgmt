@@ -48,10 +48,10 @@ func init() {
 			Spec: true,
 		},
 		T: types.NewType("func(?1, ?1) ?1"), // all int or float
-		C: simple.TypeMatch([]string{
+		Types: []string{
 			"func(int, int) int",
 			"func(float, float) float",
-		}),
+		},
 		F: Mod,
 	})
 }

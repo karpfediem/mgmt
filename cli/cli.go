@@ -54,7 +54,7 @@ func CLI(ctx context.Context, data *cliUtil.Data) (reterr error) {
 	// Log any error we're about to return so that we don't fail silently.
 	// Without this, the top-level main would only set the exit code.
 	defer func() {
-		if reterr != nil && data != nil && data.Flags.Logf != nil {
+		if reterr != nil && reterr != errLSPDiagnostics && data != nil && data.Flags.Logf != nil {
 			data.Flags.Logf("error: %v", reterr)
 		}
 	}()
@@ -81,7 +81,7 @@ func CLI(ctx context.Context, data *cliUtil.Data) (reterr error) {
 		// programming error
 		return errwrap.Wrapf(err, "cli config error")
 	}
-	err = parser.Parse(NormalizeArgs(data.Args[1:])) // XXX: args[0] needs to be dropped
+	err = parser.Parse(NormalizeArgs(normalizeLSPArgs(data.Args[1:]))) // XXX: args[0] needs to be dropped
 	if err == arg.ErrHelp {
 		parser.WriteHelp(os.Stdout)
 		return nil
@@ -91,6 +91,9 @@ func CLI(ctx context.Context, data *cliUtil.Data) (reterr error) {
 		return nil
 	}
 	if err != nil {
+		if args.LSPCmd != nil {
+			return lspUsageError(err.Error())
+		}
 		//parser.WriteHelp(os.Stdout) // TODO: is doing this helpful?
 		return cliUtil.CliParseError(err) // consistent errors
 	}
@@ -128,7 +131,7 @@ type Args struct {
 
 	CheckCmd *CheckArgs `arg:"subcommand:check" help:"check code on this machine"`
 
-	LSPCmd *LSPArgs `arg:"subcommand:lsp" help:"serve the mcl language server over standard input and output"`
+	LSPCmd *LSPArgs `arg:"subcommand:lsp" help:"serve the mcl language server over standard input and output or run one-shot editor commands"`
 
 	RunCmd *RunArgs `arg:"subcommand:run" help:"run code on this machine"`
 

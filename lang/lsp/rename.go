@@ -120,7 +120,7 @@ func (s *server) planRename(ctx context.Context, uri string, pos position, newNa
 	if snapshot.ambiguous[filename] {
 		return nil, errRenameUnresolved
 	}
-	workspace := s.workspace.candidates(ctx, s.roots, snapshot.files, snapshot.ambiguous, filename)
+	workspace := s.workspaceCandidates(ctx, snapshot, filename)
 	if workspace == nil || workspace.incomplete || workspace.renameIncomplete || ctx.Err() != nil {
 		// With only open buffers there is no way to rule out unopened importers.
 		return nil, errRenameIncomplete
@@ -136,7 +136,7 @@ func (s *server) planRename(ctx context.Context, uri string, pos position, newNa
 
 	p := &renamePlan{
 		workspace: workspace,
-		compiler:  analysis.NewWorkspaceSnapshot(workspace.root, workspace.sources, workspace.blocked),
+		compiler:  workspace.compiler(workspace.sources),
 		results:   make(map[string]*analysis.Result),
 	}
 	for _, entry := range workspace.entries {
@@ -158,6 +158,14 @@ func (s *server) planRename(ctx context.Context, uri string, pos position, newNa
 	}
 	if p.target.Path == "" {
 		return nil, nil
+	}
+	if !workspace.shared && s.sharedModuleSource(p.target.Path) {
+		shared := s.sharedWorkspaceCandidates(ctx, snapshot, filename)
+		if shared == nil || shared.incomplete || shared.renameIncomplete || ctx.Err() != nil {
+			return nil, errRenameIncomplete
+		}
+		p.workspace = shared
+		p.compiler = shared.compiler(shared.sources)
 	}
 	declarationText := workspace.sources[p.target.Path]
 	if p.target.Start < 0 || p.target.End > len(declarationText) || p.target.Start >= p.target.End {
@@ -344,7 +352,7 @@ func (s *server) renameEdit(ctx context.Context, p *renamePlan, newName string) 
 		}
 	}
 
-	compiler := analysis.NewWorkspaceSnapshot(p.workspace.root, files, p.workspace.blocked)
+	compiler := p.workspace.compiler(files)
 	for entry, before := range p.results {
 		if before == nil {
 			continue

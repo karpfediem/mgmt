@@ -83,41 +83,162 @@ type diagnosticProgram struct {
 	root, entry string
 }
 
-func (s *server) registerWorkspaceWatchers() error {
+const watchedFilesMethod = "workspace/didChangeWatchedFiles"
+
+type watchRegistrationKey struct {
+	ID     string `json:"id"`
+	Method string `json:"method"`
+}
+
+type fileWatchRegistration struct {
+	watchRegistrationKey
+	RegisterOptions struct {
+		Watchers [2]fileWatcher `json:"watchers"`
+	} `json:"registerOptions"`
+}
+
+type fileWatcher struct {
+	GlobPattern any `json:"globPattern"` // string or LSP RelativePattern
+}
+
+type relativeWatchPattern struct {
+	BaseURI string `json:"baseUri"`
+	Pattern string `json:"pattern"`
+}
+
+type moduleRootWatch struct {
+	root string
+	key  watchRegistrationKey
+}
+
+type moduleRootWatches struct {
+	enabled, ready, workspaceCovered bool
+	sequence                         uint64
+	active                           []moduleRootWatch
+}
+
+func (s *server) writeWatchRequest(id, method string, params any) error {
+	return writeFrame(s.out, struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      string `json:"id"`
+		Method  string `json:"method"`
+		Params  any    `json:"params"`
+	}{jsonRPCVersion, id, method, params})
+}
+
+func (s *server) registerFileWatches(id string, registrations []fileWatchRegistration) error {
+	return s.writeWatchRequest(id, "client/registerCapability", struct {
+		Registrations []fileWatchRegistration `json:"registrations"`
+	}{registrations})
+}
+
+func newFileWatchRegistration(key watchRegistrationKey, baseURI string) fileWatchRegistration {
+	r := fileWatchRegistration{watchRegistrationKey: key}
+	for i, glob := range [...]string{"**/*.mcl", "**/" + interfaces.MetadataFilename} {
+		var pattern any = glob
+		if baseURI != "" {
+			pattern = relativeWatchPattern{BaseURI: baseURI, Pattern: glob}
+		}
+		r.RegisterOptions.Watchers[i] = fileWatcher{GlobPattern: pattern}
+	}
+	return r
+}
+
+func (s *server) initializeWatchers() error {
+	watches := &s.moduleRootWatches
+	if watches.ready {
+		return nil
+	}
+	watches.ready = true
+	if s.watchWorkspaceFiles {
+		registered, err := s.registerWorkspaceWatchers()
+		if err != nil {
+			return err
+		}
+		watches.workspaceCovered = registered
+	}
+	return s.updateModuleRootWatchers()
+}
+
+func (s *server) registerWorkspaceWatchers() (bool, error) {
 	if len(s.roots) == 0 {
-		return nil // there are no saved workspace inputs to watch
+		return false, nil // there are no saved workspace inputs to watch
 	}
 	for _, root := range s.roots {
 		if filepath.Dir(root) == root {
-			return nil // do not ask the client to watch a volume root
+			return false, nil // do not ask the client to watch a volume root
 		}
 	}
-	type watcher struct {
-		GlobPattern string `json:"globPattern"`
+	const id = "mgmt-workspace-inputs"
+	key := watchRegistrationKey{ID: id, Method: watchedFilesMethod}
+	err := s.registerFileWatches(id, []fileWatchRegistration{newFileWatchRegistration(key, "")})
+	return err == nil, err
+}
+
+func (w *moduleRootWatches) nextID() string {
+	w.sequence++
+	return fmt.Sprintf("mgmt-module-inputs-%d", w.sequence)
+}
+
+func (s *server) updateModuleRootWatchers() error {
+	watches := &s.moduleRootWatches
+	if !watches.enabled || !watches.ready {
+		return nil
 	}
-	type registration struct {
-		ID              string `json:"id"`
-		Method          string `json:"method"`
-		RegisterOptions struct {
-			Watchers []watcher `json:"watchers"`
-		} `json:"registerOptions"`
-	}
-	type registrationParams struct {
-		Registrations []registration `json:"registrations"`
-	}
-	r := registration{ID: "mgmt-workspace-inputs", Method: "workspace/didChangeWatchedFiles"}
-	r.RegisterOptions.Watchers = []watcher{{GlobPattern: "**/*.mcl"}, {GlobPattern: "**/" + interfaces.MetadataFilename}}
-	return writeFrame(s.out, struct {
-		JSONRPC string             `json:"jsonrpc"`
-		ID      string             `json:"id"`
-		Method  string             `json:"method"`
-		Params  registrationParams `json:"params"`
-	}{
-		JSONRPC: jsonRPCVersion,
-		ID:      r.ID,
-		Method:  "client/registerCapability",
-		Params:  registrationParams{Registrations: []registration{r}},
+	var removed []watchRegistrationKey
+	watches.active = slices.DeleteFunc(watches.active, func(watch moduleRootWatch) bool {
+		if slices.Contains(s.moduleRoots, watch.root) && s.needsModuleRootWatch(watch.root) {
+			return false
+		}
+		removed = append(removed, watch.key)
+		return true
 	})
+	if len(removed) != 0 {
+		if err := s.writeWatchRequest(watches.nextID(), "client/unregisterCapability", struct {
+			// This spelling is part of the LSP wire format.
+			Unregistrations []watchRegistrationKey `json:"unregisterations"`
+		}{removed}); err != nil {
+			return err
+		}
+	}
+	var added []fileWatchRegistration
+	for _, root := range s.moduleRoots {
+		if !s.needsModuleRootWatch(root) || slices.ContainsFunc(watches.active, func(watch moduleRootWatch) bool {
+			return watch.root == root
+		}) {
+			continue
+		}
+		baseURI := (&url.URL{Scheme: "file", Path: filepath.ToSlash(root)}).String()
+		key := watchRegistrationKey{ID: watches.nextID(), Method: watchedFilesMethod}
+		added = append(added, newFileWatchRegistration(key, baseURI))
+		watches.active = append(watches.active, moduleRootWatch{root: root, key: key})
+	}
+	if len(added) == 0 {
+		return nil
+	}
+	return s.registerFileWatches(watches.nextID(), added)
+}
+
+func (s *server) needsModuleRootWatch(root string) bool {
+	if filepath.Dir(root) == root {
+		return false // Never request a watch on an entire volume.
+	}
+	// A volume workspace suppresses the broad workspace watch altogether.
+	// It must not also prevent bounded watches for explicit module roots.
+	if s.moduleRootWatches.workspaceCovered {
+		for _, workspace := range s.roots {
+			if root == workspace || workspacePathWithin(workspace, root) {
+				return false
+			}
+		}
+	}
+	for _, configured := range s.moduleRoots {
+		// If another explicit root already covers this subtree, one watch is enough.
+		if filepath.Dir(configured) != configured && workspacePathWithin(configured, root) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c diagnosticCheck) affected(changed map[string]struct{}) bool {
@@ -136,7 +257,7 @@ func (s *server) refreshDiagnostics(ctx context.Context, preferred string, chang
 	var programs map[diagnosticProgram][]analysis.Diagnostic
 	for uri, doc := range s.documents {
 		_, modified := changed[doc.path]
-		if uri != preferred && !modified && !doc.diagnostics.affected(changed) {
+		if changed != nil && uri != preferred && !modified && !doc.diagnostics.affected(changed) {
 			continue
 		}
 		doc.diagnostics = diagnosticCheck{}
@@ -218,47 +339,27 @@ func (s *server) compileDiagnostics(ctx context.Context, filename string, progra
 	if overlays.ambiguous[filename] {
 		return check
 	}
-	rootPath := filepath.VolumeName(filename) + string(filepath.Separator)
-	root := openDiscoveryRoot(s.roots, filename)
-	if root != nil {
-		defer root.Close()
-		rootPath = root.Name()
-	} else if len(s.roots) != 0 {
-		return check // outside an accessible workspace: syntax only
+	g := s.forwardWorkspaceWithIndex(ctx, &s.diagnosticInputs, filename)
+	if g == nil {
+		return check
 	}
-	w := s.diagnosticInputs.inputs(ctx, rootPath, root, overlays.files, overlays.ambiguous)
-	entry := filename
-	if filepath.Ext(filename) == interfaces.DotFileNameExtension {
-		// Prefer the nearest metadata input that actually names this source
-		// as Main; its module resolution can differ from a bare .mcl input.
-		for dir := filepath.Dir(filename); ; dir = filepath.Dir(dir) {
-			candidate := filepath.Join(dir, interfaces.MetadataFilename)
-			if file := w.read(candidate); file != nil && file.metadata != nil &&
-				filepath.Join(dir, file.metadata.Main) == filename {
-				entry = candidate
-				break
-			}
-			if dir == rootPath {
-				break
-			}
-		}
-	}
-	g := newWorkspaceGraph(w)
+	defer g.close()
+	entry := g.metadataEntry(filename)
 	if program := g.visit(entry, nil, 0); program != nil {
 		check.source = program.source
 	}
-	s.diagnosticInputs.saved, s.diagnosticInputs.open = w.saved, w.open
-	check.inputs = make(map[string]struct{}, len(w.parsed))
-	for path := range w.parsed {
+	s.diagnosticInputs.saved, s.diagnosticInputs.open = g.saved, g.open
+	check.inputs = make(map[string]struct{}, len(g.parsed))
+	for path := range g.parsed {
 		check.inputs[path] = struct{}{}
 	}
-	if _, ok := w.sources[entry]; !ok || w.incomplete || ctx.Err() != nil {
+	if _, ok := g.sources[entry]; !ok || g.incomplete || ctx.Err() != nil {
 		return check
 	}
-	program := diagnosticProgram{rootPath, entry}
+	program := diagnosticProgram{g.rootPath, entry}
 	diagnostics, ok := programs[program]
 	if !ok {
-		compiler := analysis.NewWorkspaceSnapshot(rootPath, w.sources, w.blocked)
+		compiler := g.compiler()
 		diagnostics = compiler.Diagnostics(ctx, entry)
 		programs[program] = diagnostics
 	}
@@ -278,7 +379,7 @@ func (s *server) compileDiagnostics(ctx context.Context, filename string, progra
 		}
 	}
 	for _, d := range diagnostics {
-		check.addCompilerDiagnostic(w.sources, overlays, d, s.diagnosticRelated)
+		check.addCompilerDiagnostic(g.sources, overlays, d, s.diagnosticRelated)
 	}
 	return check
 }

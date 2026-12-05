@@ -39,6 +39,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/purpleidea/mgmt/lang/analysis"
 	"github.com/purpleidea/mgmt/lang/interfaces"
 	"golang.org/x/sys/unix"
 )
@@ -73,6 +74,8 @@ type workspaceInputs struct {
 	ctx              context.Context
 	rootPath         string
 	root             *os.Root
+	imports          analysis.WorkspaceImports
+	disks            map[string]workspaceDisk
 	overlay          map[string]string
 	ambiguous        map[string]bool
 	previous         map[string]workspaceSavedInput
@@ -87,6 +90,11 @@ type workspaceInputs struct {
 	remaining        int // source bytes, including overlays and cache hits
 	incomplete       bool
 	renameIncomplete bool
+}
+
+type workspaceDisk struct {
+	root *os.Root
+	err  error
 }
 
 func workspacePathWithin(root, name string) bool {
@@ -120,20 +128,46 @@ func openDiscoveryRoot(roots []string, target string) *os.Root {
 	}
 	slices.SortFunc(matching, func(a, b string) int { return len(b) - len(a) })
 	for _, name := range matching {
-		info, err := statDiscoveryRoot(name)
-		if err != nil {
-			continue
-		}
-		root, err := os.OpenRoot(name)
-		if err != nil {
-			continue
-		}
-		if actual, err := root.Stat("."); err == nil && os.SameFile(info, actual) {
+		if root, err := openGuardedRoot(name); err == nil {
 			return root
 		}
-		root.Close()
 	}
 	return nil
+}
+
+func openGuardedRoot(name string) (*os.Root, error) {
+	volume := filepath.VolumeName(name) + string(filepath.Separator)
+	relative := strings.TrimPrefix(name, volume)
+	if !filepath.IsAbs(name) || relative == "" || filepath.Clean(name) != name {
+		return nil, fs.ErrPermission
+	}
+	// Use the volume only to pin successive directory components. Never
+	// expose its handle to an inventory or use it to open compiler inputs.
+	root, err := os.OpenRoot(volume)
+	if err != nil {
+		return nil, err
+	}
+	for component := range strings.SplitSeq(relative, string(filepath.Separator)) {
+		info, err := root.Lstat(component)
+		if err != nil || !info.IsDir() {
+			root.Close()
+			if err != nil {
+				return nil, err
+			}
+			return nil, fs.ErrPermission
+		}
+		child, err := root.OpenRoot(component)
+		root.Close()
+		if err != nil {
+			return nil, err
+		}
+		if actual, err := child.Stat("."); err != nil || !os.SameFile(info, actual) {
+			child.Close()
+			return nil, fs.ErrPermission
+		}
+		root = child
+	}
+	return root, nil
 }
 
 // inputs takes a fresh bounded view of the inputs encountered by one graph.
@@ -147,7 +181,7 @@ func (i *workspaceIndex) inputs(ctx context.Context, rootPath string, root *os.R
 		i.saved, i.open = nil, nil
 		i.root = rootPath
 	}
-	return &workspaceInputs{
+	w := &workspaceInputs{
 		ctx:          ctx,
 		rootPath:     rootPath,
 		root:         root,
@@ -164,25 +198,49 @@ func (i *workspaceIndex) inputs(ctx context.Context, rootPath string, root *os.R
 		oversized:    make(map[string]bool),
 		remaining:    workspaceMaxSourceBytes,
 	}
+	if root != nil {
+		w.imports.WorkspaceRoots = []string{rootPath}
+	} else {
+		w.imports.OverlayRoots = []string{rootPath}
+	}
+	return w
 }
 
-// Check the explicitly requested root and its ancestors without accepting a
-// symlink as a name for a different workspace.
-func statDiscoveryRoot(name string) (fs.FileInfo, error) {
-	if parent := filepath.Dir(name); parent != name {
-		if _, err := statDiscoveryRoot(parent); err != nil {
-			return nil, err
+func (w *workspaceInputs) close() {
+	for _, disk := range w.disks {
+		if disk.root != nil {
+			disk.root.Close()
 		}
 	}
-	info, err := os.Lstat(name)
-	if err == nil && !info.IsDir() {
-		return nil, fs.ErrPermission
+	if w.root != nil {
+		w.root.Close()
 	}
-	return info, err
 }
 
-func (w *workspaceInputs) relative(name string) string {
-	return strings.TrimPrefix(name, workspaceRootPrefix(w.rootPath))
+func (w *workspaceInputs) disk(root string) (*os.Root, error) {
+	if root == w.rootPath && w.root != nil {
+		return w.root, nil
+	}
+	if disk, ok := w.disks[root]; ok {
+		return disk.root, disk.err
+	}
+	if !slices.Contains(w.imports.WorkspaceRoots, root) && !slices.Contains(w.imports.ModuleRoots, root) {
+		return nil, fs.ErrNotExist // overlay-only boundary
+	}
+	fd, err := openGuardedRoot(root)
+	if w.disks == nil {
+		w.disks = make(map[string]workspaceDisk)
+	}
+	w.disks[root] = workspaceDisk{fd, err}
+	return fd, err
+}
+
+func (w *workspaceInputs) boundary(name string) string {
+	return w.imports.Boundary(filepath.Dir(name))
+}
+
+func workspaceRelativeName(root, name string) string {
+	return strings.TrimPrefix(name, workspaceRootPrefix(root))
 }
 
 func (w *workspaceInputs) stat(name string) (fs.FileInfo, error) {
@@ -192,11 +250,13 @@ func (w *workspaceInputs) stat(name string) (fs.FileInfo, error) {
 	if err := w.ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !workspacePathWithin(w.rootPath, name) {
+	root := w.boundary(name)
+	if !workspacePathWithin(root, name) {
 		return nil, fs.ErrPermission
 	}
-	if w.root == nil {
-		return nil, fs.ErrNotExist
+	disk, err := w.disk(root)
+	if err != nil {
+		return nil, err
 	}
 	if len(w.stats) >= workspaceMaxProbes {
 		w.incomplete = true
@@ -204,7 +264,7 @@ func (w *workspaceInputs) stat(name string) (fs.FileInfo, error) {
 	}
 
 	var p workspacePathInfo
-	if parent := filepath.Dir(name); parent != w.rootPath {
+	if parent := filepath.Dir(name); parent != root {
 		info, err := w.stat(parent)
 		if err == nil && !info.IsDir() {
 			err = fs.ErrPermission
@@ -212,14 +272,14 @@ func (w *workspaceInputs) stat(name string) (fs.FileInfo, error) {
 		p.err = err
 	}
 	if p.err == nil {
-		p.info, p.err = w.root.Lstat(w.relative(name))
+		p.info, p.err = disk.Lstat(workspaceRelativeName(root, name))
 	}
 	w.stats[name] = p
 	return p.info, p.err
 }
 
 func (w *workspaceInputs) read(name string) *workspaceSyntax {
-	if !workspacePathWithin(w.rootPath, name) || !workspaceSourceName(name) {
+	if !workspaceSourceName(name) || !workspacePathWithin(w.boundary(name), name) {
 		return nil
 	}
 	if file, ok := w.parsed[name]; ok {
@@ -238,6 +298,16 @@ func (w *workspaceInputs) read(name string) *workspaceSyntax {
 	if file != nil {
 		w.remaining -= len(file.text)
 		w.sources[name] = file.text
+		if m := file.metadata; m != nil {
+			dir := filepath.Dir(name)
+			if !w.imports.AllowsRelative(dir, m.Main) || !w.imports.AllowsRelative(dir, m.Path) || !w.imports.AllowsRelative(dir, m.Files) {
+				// Keep the text for error reporting, not as compiler input.
+				w.blocked[name] = true
+				w.renameIncomplete = true
+				w.parsed[name] = nil
+				return nil
+			}
+		}
 	}
 	return file
 }
@@ -246,6 +316,7 @@ func (w *workspaceInputs) readInput(name string) *workspaceSyntax {
 	info, err := w.stat(name)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		w.renameIncomplete = true
+		w.blocked[name] = true
 		return nil
 	}
 	text, open := w.overlay[name]
@@ -296,7 +367,9 @@ func (w *workspaceInputs) readInput(name string) *workspaceSyntax {
 	// O_NONBLOCK prevents waiting on a FIFO substituted since Lstat;
 	// O_NOFOLLOW rejects a substituted leaf symlink. os.Root confines
 	// resolution even if an ancestor changes while opening the file.
-	f, err := w.root.OpenFile(w.relative(name), os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+	root := w.boundary(name)
+	disk, _ := w.disk(root) // regular info above came from this disk handle
+	f, err := disk.OpenFile(workspaceRelativeName(root, name), os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		w.blocked[name] = true
 		return nil
@@ -335,23 +408,32 @@ func unchangedWorkspaceFile(a, b fs.FileInfo) bool {
 // walk inventories candidate entry names, never following symlinks. Imports
 // may explicitly name a source in a directory that isn't inventoried here.
 func (w *workspaceInputs) walk(limit int) []string {
+	return w.walkFrom(w.rootPath, &limit)
+}
+
+func (w *workspaceInputs) walkFrom(root string, remaining *int) []string {
+	disk, err := w.disk(root)
+	if err != nil {
+		w.renameIncomplete = w.renameIncomplete || !errors.Is(err, fs.ErrNotExist)
+		return nil
+	}
 	type directory struct {
 		name string
 		info fs.FileInfo
 	}
-	queue := []directory{{name: w.rootPath}}
-	modules := filepath.Join(w.rootPath, interfaces.ModuleDirectory)
+	queue := []directory{{name: root}}
+	modules := filepath.Join(root, interfaces.ModuleDirectory)
 	var entries []string
-	remaining := limit
-	for len(queue) > 0 && remaining > 0 && !w.incomplete && w.ctx.Err() == nil {
+	for len(queue) > 0 && *remaining > 0 && !w.incomplete && w.ctx.Err() == nil {
 		dir := queue[0]
 		queue = queue[1:]
-		w.walkDirectory(dir.name, dir.info, &remaining, func(name string, entry fs.DirEntry) {
+		w.walkDirectory(disk, root, dir.name, dir.info, remaining, func(name string, entry fs.DirEntry) {
 			if entry.Type()&fs.ModeSymlink != 0 {
 				return
 			}
 			if entry.IsDir() {
-				if strings.HasPrefix(entry.Name(), ".") || entry.Name() == "node_modules" || entry.Name() == "vendor" || name == modules {
+				if strings.HasPrefix(entry.Name(), ".") || entry.Name() == "node_modules" || entry.Name() == "vendor" ||
+					name == modules || slices.Contains(w.imports.ModuleRoots, name) || slices.Contains(w.imports.WorkspaceRoots, name) {
 					return
 				}
 				info, err := w.stat(name)
@@ -365,18 +447,18 @@ func (w *workspaceInputs) walk(limit int) []string {
 			}
 		})
 	}
-	if remaining == 0 {
+	if *remaining == 0 {
 		w.incomplete = true
 	}
 	return entries
 }
 
-func (w *workspaceInputs) walkDirectory(name string, expected fs.FileInfo, remaining *int, visit func(string, fs.DirEntry)) {
+func (w *workspaceInputs) walkDirectory(disk *os.Root, root, name string, expected fs.FileInfo, remaining *int, visit func(string, fs.DirEntry)) {
 	rel := "."
-	if name != w.rootPath {
-		rel = w.relative(name)
+	if name != root {
+		rel = workspaceRelativeName(root, name)
 	}
-	f, err := w.root.OpenFile(rel, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	f, err := disk.OpenFile(rel, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		w.renameIncomplete = true
 		return

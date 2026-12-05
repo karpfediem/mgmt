@@ -94,15 +94,17 @@ type renameOptions struct {
 }
 
 type capabilities struct {
-	PositionEncoding       string                 `json:"positionEncoding"`
-	TextDocumentSync       syncOptions            `json:"textDocumentSync"`
-	DefinitionProvider     bool                   `json:"definitionProvider"`
-	HoverProvider          bool                   `json:"hoverProvider"`
-	ReferencesProvider     bool                   `json:"referencesProvider"`
-	SemanticTokensProvider *semanticTokensOptions `json:"semanticTokensProvider,omitempty"`
-	CompletionProvider     completionOptions      `json:"completionProvider"`
-	DocumentFormatting     bool                   `json:"documentFormattingProvider"`
-	RenameProvider         renameOptions          `json:"renameProvider"`
+	PositionEncoding          string                 `json:"positionEncoding"`
+	TextDocumentSync          syncOptions            `json:"textDocumentSync"`
+	DefinitionProvider        bool                   `json:"definitionProvider"`
+	HoverProvider             bool                   `json:"hoverProvider"`
+	ReferencesProvider        bool                   `json:"referencesProvider"`
+	DocumentSymbolProvider    bool                   `json:"documentSymbolProvider"`
+	DocumentHighlightProvider bool                   `json:"documentHighlightProvider"`
+	SemanticTokensProvider    *semanticTokensOptions `json:"semanticTokensProvider,omitempty"`
+	CompletionProvider        completionOptions      `json:"completionProvider"`
+	DocumentFormatting        bool                   `json:"documentFormattingProvider"`
+	RenameProvider            renameOptions          `json:"renameProvider"`
 }
 
 type serverInfo struct {
@@ -114,18 +116,31 @@ type initializeParams struct {
 	WorkspaceFolders []struct {
 		URI string `json:"uri"`
 	} `json:"workspaceFolders"`
-	RootURI      string `json:"rootUri"`
-	Capabilities struct {
+	RootURI               string          `json:"rootUri"`
+	InitializationOptions json.RawMessage `json:"initializationOptions"`
+	Capabilities          struct {
 		Workspace struct {
 			WorkspaceEdit struct {
 				DocumentChanges bool `json:"documentChanges"`
 			} `json:"workspaceEdit"`
 			DidChangeWatchedFiles struct {
-				DynamicRegistration bool `json:"dynamicRegistration"`
+				DynamicRegistration    bool `json:"dynamicRegistration"`
+				RelativePatternSupport bool `json:"relativePatternSupport"`
 			} `json:"didChangeWatchedFiles"`
 		} `json:"workspace"`
 		TextDocument struct {
-			SemanticTokens *semanticTokensClientCapabilities `json:"semanticTokens"`
+			DocumentSymbol struct {
+				HierarchicalDocumentSymbolSupport bool `json:"hierarchicalDocumentSymbolSupport"`
+			} `json:"documentSymbol"`
+			Hover struct {
+				ContentFormat []string `json:"contentFormat"`
+			} `json:"hover"`
+			Completion struct {
+				CompletionItem struct {
+					DocumentationFormat []string `json:"documentationFormat"`
+				} `json:"completionItem"`
+			} `json:"completion"`
+			SemanticTokens     *semanticTokensClientCapabilities `json:"semanticTokens"`
 			PublishDiagnostics struct {
 				RelatedInformation bool `json:"relatedInformation"`
 			} `json:"publishDiagnostics"`
@@ -140,14 +155,14 @@ type document struct {
 }
 
 type openDocument struct {
-	path         string
-	text         string
-	version      int32
-	syntax       []diagnostic
-	diagnostics  diagnosticCheck
-	published    []diagnostic
-	semanticData []uint32
-	metaFields   []parser.ResourceMetaSpan
+	path        string
+	text        string
+	version     int32
+	syntax      []diagnostic
+	diagnostics diagnosticCheck
+	published   []diagnostic
+	semantic    semanticTokenDocument
+	metaFields  []parser.ResourceMetaSpan
 }
 
 type documentChange struct {
@@ -164,18 +179,23 @@ const (
 )
 
 type server struct {
-	out                   io.Writer
-	version               string
-	state                 sessionState
-	documents             map[string]openDocument
-	references            *referenceSnapshot
-	roots                 []string
-	workspace             workspaceIndex
-	diagnosticInputs      workspaceIndex
-	diagnosticRelated     bool
-	watchWorkspaceFiles   bool
-	semanticTokens        *semanticTokensOptions
-	renameDocumentChanges bool
+	out                                        io.Writer
+	version                                    string
+	state                                      sessionState
+	documents                                  map[string]openDocument
+	references                                 *referenceSnapshot
+	roots                                      []string
+	moduleRoots                                []string
+	workspace                                  workspaceIndex
+	diagnosticInputs                           workspaceIndex
+	diagnosticRelated                          bool
+	watchWorkspaceFiles                        bool
+	moduleRootWatches                          moduleRootWatches
+	semanticTokens                             *semanticTokensOptions
+	semanticTokenSequence                      uint64
+	hierarchicalDocumentSymbols                bool
+	hoverFormat, completionDocumentationFormat string
+	renameDocumentChanges                      bool
 }
 
 // Serve runs a single LSP session on in and out. It writes only framed JSON-RPC
@@ -275,9 +295,13 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 			return s.fail(id, codeInvalidParams, "Invalid params")
 		}
 		s.semanticTokens = negotiateSemanticTokens(p.Capabilities.TextDocument.SemanticTokens)
+		s.hierarchicalDocumentSymbols = p.Capabilities.TextDocument.DocumentSymbol.HierarchicalDocumentSymbolSupport
+		s.hoverFormat = preferredDocumentationFormat(p.Capabilities.TextDocument.Hover.ContentFormat)
+		s.completionDocumentationFormat = preferredDocumentationFormat(p.Capabilities.TextDocument.Completion.CompletionItem.DocumentationFormat)
 		s.renameDocumentChanges = p.Capabilities.Workspace.WorkspaceEdit.DocumentChanges
 		s.diagnosticRelated = p.Capabilities.TextDocument.PublishDiagnostics.RelatedInformation
 		s.watchWorkspaceFiles = p.Capabilities.Workspace.DidChangeWatchedFiles.DynamicRegistration
+		s.moduleRootWatches.enabled = s.watchWorkspaceFiles && p.Capabilities.Workspace.DidChangeWatchedFiles.RelativePatternSupport
 		result := struct {
 			Capabilities capabilities `json:"capabilities"`
 			ServerInfo   serverInfo   `json:"serverInfo"`
@@ -285,19 +309,22 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 			Capabilities: capabilities{
 				// LSP requires clients to support UTF-16, even when it is
 				// not listed in general.positionEncodings.
-				PositionEncoding:       "utf-16",
-				TextDocumentSync:       syncOptions{OpenClose: true, Change: 1, Save: true}, // Full sync.
-				DefinitionProvider:     true,
-				HoverProvider:          true,
-				ReferencesProvider:     true,
-				SemanticTokensProvider: s.semanticTokens,
-				CompletionProvider:     completionOptions{TriggerCharacters: []string{"$", ".", ":", `"`}},
-				DocumentFormatting:     true,
-				RenameProvider:         renameOptions{PrepareProvider: true},
+				PositionEncoding:          "utf-16",
+				TextDocumentSync:          syncOptions{OpenClose: true, Change: 1, Save: true}, // Full sync.
+				DefinitionProvider:        true,
+				HoverProvider:             true,
+				ReferencesProvider:        true,
+				DocumentSymbolProvider:    true,
+				DocumentHighlightProvider: true,
+				SemanticTokensProvider:    s.semanticTokens,
+				CompletionProvider:        completionOptions{TriggerCharacters: []string{"$", ".", ":", `"`}},
+				DocumentFormatting:        true,
+				RenameProvider:            renameOptions{PrepareProvider: true},
 			},
 			ServerInfo: serverInfo{Name: "mgmt", Version: s.version},
 		}
 		s.roots = p.workspaceRoots()
+		s.moduleRoots = configuredModuleRoots(s.roots, parseWorkspaceModuleRoots(p.InitializationOptions))
 		s.state = initialized
 		return writeFrame(s.out, response{JSONRPC: jsonRPCVersion, ID: id, Result: result})
 
@@ -311,8 +338,14 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 	case "textDocument/definition", "textDocument/hover", "textDocument/references":
 		return s.referenceRequest(ctx, method, id, params)
 
-	case "textDocument/semanticTokens/full":
-		return s.semanticTokensRequest(id, params)
+	case "textDocument/documentSymbol":
+		return s.documentSymbolRequest(ctx, id, params)
+
+	case "textDocument/documentHighlight":
+		return s.documentHighlightRequest(ctx, id, params)
+
+	case "textDocument/semanticTokens/full", "textDocument/semanticTokens/range", "textDocument/semanticTokens/full/delta":
+		return s.semanticTokensRequest(method, id, params)
 
 	case "textDocument/completion":
 		return s.completionRequest(ctx, id, params)
@@ -383,11 +416,10 @@ func (s *server) fail(id json.RawMessage, code int, message string) error {
 func (s *server) notify(ctx context.Context, method string, params json.RawMessage) error {
 	switch method {
 	case "initialized":
-		if s.watchWorkspaceFiles {
-			s.watchWorkspaceFiles = false
-			return s.registerWorkspaceWatchers()
-		}
-		return nil
+		return s.initializeWatchers()
+
+	case "workspace/didChangeConfiguration":
+		return s.changeWorkspaceConfiguration(ctx, params)
 
 	case "textDocument/didOpen":
 		var p struct {
@@ -494,7 +526,7 @@ func (s *server) updateDocument(ctx context.Context, uri string, doc openDocumen
 	var tokens []parser.TokenSpan
 	doc.syntax, tokens, doc.metaFields = analyzeInput(doc.path, doc.text, s.semanticTokens != nil)
 	if s.semanticTokens != nil {
-		doc.semanticData = s.semanticTokens.encode(doc.text, tokens)
+		doc.semantic.update(s.semanticTokens.encode(doc.text, tokens))
 	}
 	if doc.path == "" {
 		doc.published = doc.syntax
@@ -508,6 +540,9 @@ func (s *server) updateDocument(ctx context.Context, uri string, doc openDocumen
 }
 
 func (s *server) publish(uri string, version *int32, diagnostics []diagnostic) error {
+	if s.out == nil {
+		return nil // One-shot validation reads the diagnostics without sending a notification.
+	}
 	if diagnostics == nil {
 		diagnostics = []diagnostic{} // LSP requires an array, even when clearing.
 	}

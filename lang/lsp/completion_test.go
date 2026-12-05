@@ -173,6 +173,8 @@ func TestServeCompletionFollowsUnsavedAliases(t *testing.T) {
 	stale, stalePos := completionTestCursor(t, "import \"golang/strings\" as morning_watch\n$check = dispatch_table.has_pr^")
 	fresh, freshPos := completionTestCursor(t, "import \"golang/strings\" as morning_watch\n$check = morning_watch.has_pr^")
 	shadow, shadowPos := completionTestCursor(t, "import \"golang/strings\" as dispatch_table\nclass machinery {\n  import \"fmt\" as dispatch_table\n  $check = dispatch_table.has_pr^")
+	same, samePos := completionTestCursor(t, "import \"golang/strings\" as dispatch_table\nclass machinery {\n  import \"strings\" as dispatch_table\n  $check = dispatch_table.has_pr^")
+	control, controlPos := completionTestCursor(t, "import \"golang/strings\" as dispatch_table\nclass machinery {\n  import \"fmt\" as dispatch_table\n  $check = dispatch_table.has_pre^fix(\"alpha\", \"al\")\n}\ninclude machinery\n")
 	replies := serveReferenceSession(t,
 		openReferenceDocument(uri, 1, old),
 		completionQuery("old", uri, oldPos),
@@ -184,16 +186,25 @@ func TestServeCompletionFollowsUnsavedAliases(t *testing.T) {
 		completionQuery("fresh", uri, freshPos),
 		changeReferenceDocument(uri, 4, shadow),
 		completionQuery("shadow", uri, shadowPos),
+		changeReferenceDocument(uri, 5, same),
+		completionQuery("same", uri, samePos),
+		changeReferenceDocument(uri, 6, control),
+		referenceQuery("control", "hover", uri, controlPos.Line, controlPos.Character),
 	)
-	for _, id := range []string{"old", "fresh"} {
+	for _, id := range []string{"old", "fresh", "shadow"} {
 		item := needCompletionItem(t, completionTestItems(t, replies[id]), "has_prefix", completionFunction)
 		if item.FilterText != "has_prefix" || item.TextEdit.NewText != "has_prefix" || item.Detail != "golang/strings" {
 			t.Errorf("incorrect alias member edit: %+v", item)
 		}
 	}
-	for _, id := range []string{"stale", "ignored-version", "shadow"} {
+	for _, id := range []string{"stale", "ignored-version"} {
 		absentCompletions(t, completionTestItems(t, replies[id]), "has_prefix")
 	}
+	item := needCompletionItem(t, completionTestItems(t, replies["same"]), "has_prefix", completionFunction)
+	if item.Detail != "strings" || item.Documentation == nil || !strings.Contains(item.Documentation.Value, "**Module:** `strings`") {
+		t.Errorf("same-name member should come from the nearer import: %+v", item)
+	}
+	checkDocumentationHover(t, control, replies["control"], "markdown", "has_prefix", "**Module:** `golang/strings`")
 }
 
 func TestServeCompletionWorkspaceExports(t *testing.T) {
