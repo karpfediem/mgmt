@@ -96,6 +96,13 @@ type lexParseAST struct {
 	// comments are collected by the lexer in order of appearance.
 	comments []*interfaces.Comment
 
+	tokens *tokenCollector
+	holes  []TokenSpan
+
+	// The first syntax error ends an ordinary parse. Remember the same
+	// error in editor mode, where yacc resumes at a statement boundary.
+	recoveryErr error
+
 	lexerErr error // from lexer
 	parseErr error // from Error(e string)
 }
@@ -114,32 +121,57 @@ func LexParse(input io.Reader) (interfaces.Stmt, error) {
 // Make sure that the final character is a newline, or the parser may error.
 func LexParseWithComments(input io.Reader) (interfaces.Stmt, []*interfaces.Comment, error) {
 	lp := &lexParseAST{}
-	// parseResult is a seemingly unused field in the Lexer struct for us...
-	lexer := NewLexerWithInit(input, func(y *Lexer) { y.parseResult = lp })
-	yyParse(lexer) // writes the result to lp.ast
-	if len(lexer.stack) != 0 {
-		// Nex pops the outer frame when Lex consumes EOF. If yyParse
-		// stopped earlier, the scanner still needs a receiver for EOF
-		// even after Stop. Drain after selecting the return values so
-		// lexing discarded tokens cannot change the reported error.
-		defer func() {
-			lexer.Stop()
-			var ignored yySymType
-			for lexer.Lex(&ignored) != 0 {
-			}
-		}()
-	}
-	var err error
-	if e := lp.parseErr; e != nil {
-		err = e
-	}
-	if e := lp.lexerErr; e != nil {
-		err = e
-	}
-	if err != nil {
+	if err := runLexParse(input, lp); err != nil {
 		return nil, nil, err
 	}
 	return lp.ast, lp.comments, nil
+}
+
+// LexParseWithSemanticTokens parses an editor document and returns its
+// compiler-classified tokens. The AST and diagnostic use the same grammar as
+// LexParse, with an implicit final newline for documents that lack one.
+// On error the AST is nil, but token classification continues where possible.
+func LexParseWithSemanticTokens(source string) (interfaces.Stmt, []TokenSpan, error) {
+	var input io.Reader = strings.NewReader(source)
+	if source != "" && source[len(source)-1] != '\n' {
+		input = io.MultiReader(input, strings.NewReader("\n"))
+	}
+	lp := &lexParseAST{tokens: &tokenCollector{source: source}}
+	err := runLexParse(input, lp)
+	spans := lp.semanticSpans()
+	if err != nil {
+		return nil, spans, err
+	}
+	return lp.ast, spans, nil
+}
+
+func runLexParse(input io.Reader, lp *lexParseAST) error {
+	lexer := NewLexerWithInit(input, func(y *Lexer) { y.parseResult = lp })
+	yyParse(lexer)
+	err := lp.err()
+	if len(lexer.stack) != 0 {
+		// Nex pops the outer frame when Lex consumes EOF. If yyParse
+		// stopped earlier, the scanner still needs a receiver for EOF.
+		// Editor mode uses the remaining lexical tokens; an ordinary
+		// parse cancels the scanner. Neither changes the reported error.
+		if lp.tokens == nil {
+			lexer.Stop()
+		}
+		var ignored yySymType
+		for lexer.Lex(&ignored) != 0 {
+		}
+	}
+	return err
+}
+
+func (lp *lexParseAST) err() error {
+	if lp.recoveryErr != nil {
+		return lp.recoveryErr
+	}
+	if lp.lexerErr != nil {
+		return lp.lexerErr
+	}
+	return lp.parseErr
 }
 
 // LexParseWithOffsets takes an io.Reader input and a list of corresponding

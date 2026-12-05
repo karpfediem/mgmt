@@ -55,6 +55,22 @@ const (
 	UseOptimizedConcat = true
 )
 
+// VisitVariableSpans calls visit with the half-open UTF-8 byte span of each
+// variable name in a string literal's contents. Invalid interpolation returns
+// the same error as Parse and does not visit any spans.
+func VisitVariableSpans(data string, visit func(start, end int)) error {
+	sequence, err := parse(data, true)
+	if err != nil {
+		return err
+	}
+	for _, term := range sequence {
+		if variable, ok := term.(locatedVariable); ok {
+			visit(variable.start, variable.start+len(variable.Name))
+		}
+	}
+	return nil
+}
+
 // StrInterpolate interpolates a string and returns the representative AST. If
 // there was nothing to interpolate, this returns (nil, nil).
 func StrInterpolate(str string, textarea *interfaces.Textarea, data *interfaces.Data) (interfaces.Expr, error) {

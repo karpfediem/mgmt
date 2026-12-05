@@ -1,0 +1,33 @@
+--- parser/lexer.nn.go
++++ parser/lexer.nn.go
+@@ -92,7 +92,9 @@
+ 					panic(err)
+ 				}
+ 			}
+-			if !atEOF {
++			// A longer match may have read past the last accepting state.
++			// Process any buffered suffix before handling EOF again.
++			if n < len(buf) {
+ 				r := buf[n]
+ 				n++
+ 				// Appending survivors never overwrites an unread state.
+@@ -159,9 +161,6 @@
+ 					if len(family[matchi].nest) > 0 {
+ 						scan(bufio.NewReader(strings.NewReader(text)), ch, ch_stop, family[matchi].nest, line, column)
+ 					}
+-					if atEOF {
+-						break
+-					}
+ 					for _, r := range text {
+ 						lcUpdate(r)
+ 					}
+@@ -3096,7 +3095,5 @@
+-// Lex runs the lexer. Always returns 0.
+-// When the -s option is given, this function is not generated;
+-// instead, the NN_FUN macro runs the lexer.
+-func (yylex *Lexer) Lex(lval *yySymType) int {
++// lex returns the next terminal, or zero at EOF.
++func (yylex *Lexer) lex(lval *yySymType) int {
+ OUTER0:
+ 	for {
+ 		switch yylex.next(0) {

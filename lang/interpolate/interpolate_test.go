@@ -29,7 +29,7 @@
 
 //go:build !root
 
-package interpolate
+package interpolate_test
 
 import (
 	"fmt"
@@ -41,6 +41,7 @@ import (
 	"github.com/purpleidea/mgmt/lang/ast"
 	"github.com/purpleidea/mgmt/lang/funcs"
 	"github.com/purpleidea/mgmt/lang/interfaces"
+	"github.com/purpleidea/mgmt/lang/interpolate"
 	"github.com/purpleidea/mgmt/lang/parser"
 	"github.com/purpleidea/mgmt/lang/types"
 	"github.com/purpleidea/mgmt/util"
@@ -61,7 +62,7 @@ func TestInterpolateVariableLocations(t *testing.T) {
 	data := &interfaces.Data{
 		Base:            "/workspace/",
 		Metadata:        &interfaces.Metadata{Main: "main.mcl"},
-		StrInterpolater: StrInterpolate,
+		StrInterpolater: interpolate.StrInterpolate,
 		Logf:            t.Logf,
 	}
 	if err := prog.Init(data); err != nil {
@@ -274,7 +275,7 @@ func TestInterpolate0(t *testing.T) {
 
 			data := &interfaces.Data{
 				// TODO: add missing fields here if/when needed
-				StrInterpolater: StrInterpolate,
+				StrInterpolater: interpolate.StrInterpolate,
 
 				Debug: testing.Verbose(), // set via the -test.v flag to `go test`
 				Logf: func(format string, v ...interface{}) {
@@ -526,7 +527,7 @@ func TestInterpolateBasicStmt(t *testing.T) {
 
 			data := &interfaces.Data{
 				// TODO: add missing fields here if/when needed
-				StrInterpolater: StrInterpolate,
+				StrInterpolater: interpolate.StrInterpolate,
 
 				Debug: testing.Verbose(), // set via the -test.v flag to `go test`
 				Logf: func(format string, v ...interface{}) {
@@ -895,7 +896,7 @@ func TestInterpolateBasicExpr(t *testing.T) {
 
 			data := &interfaces.Data{
 				// TODO: add missing fields here if/when needed
-				StrInterpolater: StrInterpolate,
+				StrInterpolater: interpolate.StrInterpolate,
 
 				Debug: testing.Verbose(), // set via the -test.v flag to `go test`
 				Logf: func(format string, v ...interface{}) {

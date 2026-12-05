@@ -37,7 +37,7 @@ build: parser/lexer.nn.go parser/y.go interpolate/parse.generated.go
 clean:
 	@rm -f parser/lexer.nn.go parser/y.go parser/y.output interpolate/parse.generated.go || true
 
-parser/lexer.nn.go: parser/lexer.nex parser/lexer-state-reuse.patch
+parser/lexer.nn.go: parser/lexer.nex parser/lexer-state-reuse.patch parser/lexer-token-stream.patch
 	@echo "Generating: lexer..."
 	# Stage the output so a failed generation cannot publish an unpatched lexer.
 	set -e; \
@@ -48,6 +48,7 @@ parser/lexer.nn.go: parser/lexer.nex parser/lexer-state-reuse.patch
 	sed -i $$'/^import (/ {N;N;N;N;/^import (\\n\t"bufio"\\n\t"io"\\n\t"strings"\\n)/d;}' "$$out"; \
 	gofmt -s -w "$$out"; \
 	patch -f -F 0 "$$out" < parser/lexer-state-reuse.patch; \
+	patch -f -F 0 "$$out" < parser/lexer-token-stream.patch; \
 	../misc/header.sh "$$out"; \
 	mv "$$out" "$@"
 

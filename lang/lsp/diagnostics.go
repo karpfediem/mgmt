@@ -34,8 +34,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path"
 	"strings"
 
+	"github.com/purpleidea/mgmt/lang/interfaces"
 	"github.com/purpleidea/mgmt/lang/parser"
 )
 
@@ -56,10 +58,13 @@ type diagnostic struct {
 	Message  string      `json:"message"`
 }
 
-func syntaxDiagnostics(text string) []diagnostic {
-	err := parseDocument(text)
+func analyzeInput(filename, text string, semantic bool) ([]diagnostic, []parser.TokenSpan) {
+	if path.Base(filename) == interfaces.MetadataFilename {
+		return nil, nil // YAML is a compiler input, not an MCL source buffer.
+	}
+	tokens, err := parseDocument(text, semantic)
 	if err == nil {
-		return nil
+		return nil, tokens
 	}
 
 	var d diagnostic
@@ -68,7 +73,7 @@ func syntaxDiagnostics(text string) []diagnostic {
 	var parseErr *parser.LexParseErr
 	if !errors.As(err, &parseErr) {
 		d.Message = err.Error()
-		return []diagnostic{d}
+		return []diagnostic{d}, tokens
 	}
 	row, col := parseErr.ErrorPos()
 	if parseErr.Err == parser.ErrParseError && strings.HasPrefix(parseErr.Str, "syntax error: unexpected $end") {
@@ -84,10 +89,10 @@ func syntaxDiagnostics(text string) []diagnostic {
 	} else {
 		d.Message = parseErr.Error()
 	}
-	return []diagnostic{d}
+	return []diagnostic{d}, tokens
 }
 
-func parseDocument(text string) (err error) {
+func parseDocument(text string, semantic bool) (tokens []parser.TokenSpan, err error) {
 	// Keep an unexpected parser panic from taking down the editor session.
 	// This recovery surrounds only the upstream parser invocation.
 	defer func() {
@@ -96,15 +101,21 @@ func parseDocument(text string) (err error) {
 		}
 	}()
 
+	// Both calls only build an AST. They do not initialize the language
+	// runtime, resolve imports, read from the URI, or execute the document.
+	if semantic {
+		_, tokens, err = parser.LexParseWithSemanticTokens(text)
+		return tokens, err
+	}
+
 	var in io.Reader = strings.NewReader(text)
 	if len(text) > 0 && text[len(text)-1] != '\n' {
 		// LexParse expects a final LF. Do not copy the document to add one.
 		in = io.MultiReader(in, strings.NewReader("\n"))
 	}
-	// The parser builds an AST only. Do not initialize the language runtime,
-	// resolve imports, read from the URI, or run anything in the document.
+	// No token collection is needed when the client has not requested it.
 	_, err = parser.LexParse(in)
-	return err
+	return nil, err
 }
 
 // parserRange converts nex's LF-delimited, rune-based coordinates to LSP's

@@ -27,7 +27,7 @@
 // additional permission if he deems it necessary to achieve the goals of this
 // additional permission.
 
-// Package lsp serves editor diagnostics and variable references for MCL.
+// Package lsp serves editor diagnostics, navigation, and semantic tokens for MCL.
 package lsp
 
 import (
@@ -37,6 +37,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"runtime/debug"
 	"unicode/utf8"
 )
 
@@ -75,11 +76,29 @@ type syncOptions struct {
 }
 
 type capabilities struct {
-	PositionEncoding   string      `json:"positionEncoding"`
-	TextDocumentSync   syncOptions `json:"textDocumentSync"`
-	DefinitionProvider bool        `json:"definitionProvider"`
-	HoverProvider      bool        `json:"hoverProvider"`
-	ReferencesProvider bool        `json:"referencesProvider"`
+	PositionEncoding       string                 `json:"positionEncoding"`
+	TextDocumentSync       syncOptions            `json:"textDocumentSync"`
+	DefinitionProvider     bool                   `json:"definitionProvider"`
+	HoverProvider          bool                   `json:"hoverProvider"`
+	ReferencesProvider     bool                   `json:"referencesProvider"`
+	SemanticTokensProvider *semanticTokensOptions `json:"semanticTokensProvider,omitempty"`
+}
+
+type serverInfo struct {
+	Name    string `json:"name"`
+	Version string `json:"version,omitempty"`
+}
+
+type initializeParams struct {
+	WorkspaceFolders []struct {
+		URI string `json:"uri"`
+	} `json:"workspaceFolders"`
+	RootURI      string `json:"rootUri"`
+	Capabilities struct {
+		TextDocument struct {
+			SemanticTokens *semanticTokensClientCapabilities `json:"semanticTokens"`
+		} `json:"textDocument"`
+	} `json:"capabilities"`
 }
 
 type document struct {
@@ -89,9 +108,10 @@ type document struct {
 }
 
 type openDocument struct {
-	path    string
-	text    string
-	version int32
+	path         string
+	text         string
+	version      int32
+	semanticData []uint32
 }
 
 type documentChange struct {
@@ -108,12 +128,13 @@ const (
 )
 
 type server struct {
-	out        io.Writer
-	state      sessionState
-	documents  map[string]openDocument
-	references *referenceSnapshot
-	roots      []string
-	workspace  workspaceIndex
+	out            io.Writer
+	state          sessionState
+	documents      map[string]openDocument
+	references     *referenceSnapshot
+	roots          []string
+	workspace      workspaceIndex
+	semanticTokens *semanticTokensOptions
 }
 
 // Serve runs a single LSP session on in and out. It writes only framed JSON-RPC
@@ -197,22 +218,28 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 		if len(params) == 0 || params[0] != '{' {
 			return s.fail(id, codeInvalidParams, "Invalid params")
 		}
-		roots, err := parseWorkspaceRoots(params)
-		if err != nil {
+		var p initializeParams
+		if err := json.Unmarshal(params, &p); err != nil {
 			return s.fail(id, codeInvalidParams, "Invalid params")
 		}
+		s.semanticTokens = negotiateSemanticTokens(p.Capabilities.TextDocument.SemanticTokens)
 		result := struct {
 			Capabilities capabilities `json:"capabilities"`
+			ServerInfo   serverInfo   `json:"serverInfo"`
 		}{
 			Capabilities: capabilities{
-				PositionEncoding:   "utf-16",
-				TextDocumentSync:   syncOptions{OpenClose: true, Change: 1}, // Full sync.
-				DefinitionProvider: true,
-				HoverProvider:      true,
-				ReferencesProvider: true,
+				// LSP requires clients to support UTF-16, even when it is
+				// not listed in general.positionEncodings.
+				PositionEncoding:       "utf-16",
+				TextDocumentSync:       syncOptions{OpenClose: true, Change: 1}, // Full sync.
+				DefinitionProvider:     true,
+				HoverProvider:          true,
+				ReferencesProvider:     true,
+				SemanticTokensProvider: s.semanticTokens,
 			},
+			ServerInfo: serverInfo{Name: "mgmt", Version: buildVersion()},
 		}
-		s.roots = roots
+		s.roots = p.workspaceRoots()
 		s.state = initialized
 		return writeFrame(s.out, response{JSONRPC: jsonRPCVersion, ID: id, Result: result})
 
@@ -226,21 +253,39 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 	case "textDocument/definition", "textDocument/hover", "textDocument/references":
 		return s.referenceRequest(ctx, method, id, params)
 
+	case "textDocument/semanticTokens/full":
+		return s.semanticTokensRequest(id, params)
+
 	default:
 		return s.fail(id, codeMethodNotFound, "Method not found")
 	}
 }
 
-func parseWorkspaceRoots(params json.RawMessage) ([]string, error) {
-	var p struct {
-		WorkspaceFolders []struct {
-			URI string `json:"uri"`
-		} `json:"workspaceFolders"`
-		RootURI string `json:"rootUri"`
+func buildVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
 	}
-	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, err
+	if info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
 	}
+	var revision string
+	var modified bool
+	for _, setting := range info.Settings {
+		switch setting.Key {
+		case "vcs.revision":
+			revision = setting.Value
+		case "vcs.modified":
+			modified = setting.Value == "true"
+		}
+	}
+	if revision != "" && modified {
+		revision += "+dirty"
+	}
+	return revision
+}
+
+func (p initializeParams) workspaceRoots() []string {
 	var roots []string
 	seen := make(map[string]bool)
 	for _, folder := range p.WorkspaceFolders {
@@ -257,7 +302,7 @@ func parseWorkspaceRoots(params json.RawMessage) ([]string, error) {
 			roots = append(roots, filepath.Clean(root))
 		}
 	}
-	return roots, nil
+	return roots
 }
 
 func (s *server) fail(id json.RawMessage, code int, message string) error {
@@ -284,10 +329,7 @@ func (s *server) notify(method string, params json.RawMessage) error {
 		if prev, open := s.documents[doc.URI]; open && *doc.Version <= prev.version {
 			return nil
 		}
-		filename := inputPath(doc.URI)
-		s.documents[doc.URI] = openDocument{path: filename, text: *doc.Text, version: *doc.Version}
-		s.references = nil
-		return s.publish(doc.URI, doc.Version, inputDiagnostics(filename, *doc.Text))
+		return s.updateDocument(doc.URI, openDocument{path: inputPath(doc.URI), text: *doc.Text, version: *doc.Version})
 
 	case "textDocument/didChange":
 		var p struct {
@@ -307,11 +349,8 @@ func (s *server) notify(method string, params json.RawMessage) error {
 				return nil // An incremental edit is not a full document snapshot.
 			}
 		}
-		text := *p.ContentChanges[len(p.ContentChanges)-1].Text
-		prev.text, prev.version = text, *doc.Version
-		s.documents[doc.URI] = prev
-		s.references = nil
-		return s.publish(doc.URI, doc.Version, inputDiagnostics(prev.path, text))
+		prev.text, prev.version = *p.ContentChanges[len(p.ContentChanges)-1].Text, *doc.Version
+		return s.updateDocument(doc.URI, prev)
 
 	case "textDocument/didClose":
 		var p struct {
@@ -331,6 +370,16 @@ func (s *server) notify(method string, params json.RawMessage) error {
 	default:
 		return nil // Unknown notifications have no response.
 	}
+}
+
+func (s *server) updateDocument(uri string, doc openDocument) error {
+	diagnostics, tokens := analyzeInput(doc.path, doc.text, s.semanticTokens != nil)
+	if s.semanticTokens != nil {
+		doc.semanticData = s.semanticTokens.encode(doc.text, tokens)
+	}
+	s.documents[uri] = doc
+	s.references = nil
+	return s.publish(uri, &doc.version, diagnostics)
 }
 
 func (s *server) publish(uri string, version *int32, diagnostics []diagnostic) error {

@@ -28,6 +28,17 @@ not the return type of a call when the cursor is on its name. Builtins without
 an MCL source declaration have no reference list. A class body that is never
 included is not scoped, so its uses are not reported.
 
+The syntax authority is the compiler in the `mgmt` executable that runs the
+server. Opening a different revision of the mgmt source tree does not change
+that grammar. For example, older revisions used `||` after a lookup; current
+MCL uses `<|>`. To edit an older dialect, the server must be built with that
+dialect's compiler. The editor does not reinterpret a rejected operator.
+
+Editors that negotiate full-document semantic tokens can also use this grammar
+for highlighting. Tokens describe roles, not colors: for example, `collect`
+introduces a resource collection statement but names a namespace in
+`collect.res(...)`. The client chooses how to display those roles.
+
 Open the project folder in your editor. The server uses the local folders
 reported by the editor in `workspaceFolders`, or its local `rootUri` when no
 local workspace folders are supplied. No project-specific LSP settings are

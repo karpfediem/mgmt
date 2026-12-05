@@ -78,22 +78,27 @@ func TestServeLifecycle(t *testing.T) {
 
 	var init struct {
 		Capabilities struct {
-			PositionEncoding   string `json:"positionEncoding"`
-			DefinitionProvider bool   `json:"definitionProvider"`
-			ReferencesProvider bool   `json:"referencesProvider"`
-			HoverProvider      bool   `json:"hoverProvider"`
-			TextDocumentSync   struct {
+			PositionEncoding       string          `json:"positionEncoding"`
+			DefinitionProvider     bool            `json:"definitionProvider"`
+			ReferencesProvider     bool            `json:"referencesProvider"`
+			HoverProvider          bool            `json:"hoverProvider"`
+			SemanticTokensProvider json.RawMessage `json:"semanticTokensProvider"`
+			TextDocumentSync       struct {
 				OpenClose bool `json:"openClose"`
 				Change    int  `json:"change"`
 			} `json:"textDocumentSync"`
 		} `json:"capabilities"`
+		ServerInfo struct {
+			Name string `json:"name"`
+		} `json:"serverInfo"`
 	}
 	if err := json.Unmarshal(replies[1].Result, &init); err != nil {
 		t.Fatalf("initialize result: %v", err)
 	}
-	if string(replies[1].ID) != `"setup"` || init.Capabilities.PositionEncoding != "utf-16" ||
+	if string(replies[1].ID) != `"setup"` || init.ServerInfo.Name != "mgmt" || init.Capabilities.PositionEncoding != "utf-16" ||
 		!init.Capabilities.TextDocumentSync.OpenClose || init.Capabilities.TextDocumentSync.Change != 1 ||
-		!init.Capabilities.DefinitionProvider || !init.Capabilities.ReferencesProvider || !init.Capabilities.HoverProvider {
+		!init.Capabilities.DefinitionProvider || !init.Capabilities.ReferencesProvider || !init.Capabilities.HoverProvider ||
+		init.Capabilities.SemanticTokensProvider != nil {
 		t.Fatalf("unexpected initialize response: %+v", replies[1])
 	}
 

@@ -48,6 +48,12 @@ func TestSyntaxDiagnosticsPositions(t *testing.T) {
 			msg:  "unrecognized",
 		},
 		{
+			name: "invalid token before valid collect remains a diagnostic",
+			text: "@\ncollect cloud:bucket \"disk\" {}",
+			want: sourceRange{Start: position{0, 0}, End: position{0, 1}},
+			msg:  "unrecognized",
+		},
+		{
 			name: "columns reset after CRLF",
 			text: "# 😀\r\n$x = \"😀\" @",
 			want: sourceRange{Start: position{1, 10}, End: position{1, 11}},
@@ -80,9 +86,11 @@ func TestSyntaxDiagnosticsPositions(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := syntaxDiagnostics(tt.text)
-			if len(got) != 1 || got[0].Range != tt.want || !strings.Contains(got[0].Message, tt.msg) {
-				t.Fatalf("got %+v, want %q at %+v", got, tt.msg, tt.want)
+			for _, semantic := range []bool{false, true} {
+				got, _ := analyzeInput("", tt.text, semantic)
+				if len(got) != 1 || got[0].Range != tt.want || !strings.Contains(got[0].Message, tt.msg) {
+					t.Fatalf("semantic=%t: got %+v, want %q at %+v", semantic, got, tt.msg, tt.want)
+				}
 			}
 		})
 	}

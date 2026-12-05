@@ -218,6 +218,25 @@ prog:
 		// newline!
 		$$.stmt = $1.stmt
 	}
+	// Resume at statement boundaries only for the editor. The synthetic
+	// error reduction itself stops a strict parse immediately.
+|	prog syntax_error NEWLINE
+	{
+		$$.stmt = $1.stmt
+		Errflag = 0
+	}
+;
+syntax_error:
+	error
+	{
+		lp := cast(yylex)
+		if lp.tokens == nil {
+			return 1
+		}
+		if lp.recoveryErr == nil {
+			lp.recoveryErr = lp.err()
+		}
+	}
 ;
 stmt:
 	COMMENT
@@ -277,6 +296,8 @@ stmt:
 	// `for $index, $value in $list { <body> }`
 |	FOR var_identifier COMMA var_identifier IN expr OPEN_CURLY prog CLOSE_CURLY
 	{
+		semanticName(yylex, $2, "variable", "declaration")
+		semanticName(yylex, $4, "variable", "declaration")
 		stmt := &ast.StmtFor{
 			Index: $2.str, // no $ prefix
 			Value: $4.str, // no $ prefix
@@ -294,6 +315,8 @@ stmt:
 	// `forkv $key, $val in $map { <body> }`
 |	FORKV var_identifier COMMA var_identifier IN expr OPEN_CURLY prog CLOSE_CURLY
 	{
+		semanticName(yylex, $2, "variable", "declaration")
+		semanticName(yylex, $4, "variable", "declaration")
 		stmt := &ast.StmtForKV{
 			Key:  $2.str, // no $ prefix
 			Val:  $4.str, // no $ prefix
@@ -313,6 +336,7 @@ stmt:
 	// `func name(<arg>, <arg>) { <expr> }`
 |	FUNC_IDENTIFIER IDENTIFIER OPEN_PAREN args CLOSE_PAREN OPEN_CURLY opt_newlines expr opt_newlines CLOSE_CURLY
 	{
+		semanticRole(yylex, $2, "function", "definition")
 		body := &ast.ExprBlock{
 			Inner: $8.expr,
 		}
@@ -332,6 +356,7 @@ stmt:
 	// `func name(...) <type> { <expr> }`
 |	FUNC_IDENTIFIER IDENTIFIER OPEN_PAREN args CLOSE_PAREN type OPEN_CURLY opt_newlines expr opt_newlines CLOSE_CURLY
 	{
+		semanticRole(yylex, $2, "function", "definition")
 		body := &ast.ExprBlock{
 			Inner: $9.expr,
 		}
@@ -379,6 +404,7 @@ stmt:
 	// `class name { <prog> }`
 |	CLASS_IDENTIFIER colon_identifier OPEN_CURLY prog CLOSE_CURLY
 	{
+		semanticName(yylex, $2, "class", "definition")
 		$$.stmt = &ast.StmtClass{
 			Name:         $2.str,
 			NameTextarea: nameTextarea($2),
@@ -392,6 +418,7 @@ stmt:
 	// `class name(<arg>, <arg>) { <prog> }`
 |	CLASS_IDENTIFIER colon_identifier OPEN_PAREN args CLOSE_PAREN OPEN_CURLY prog CLOSE_CURLY
 	{
+		semanticName(yylex, $2, "class", "definition")
 		$$.stmt = &ast.StmtClass{
 			Name:         $2.str,
 			NameTextarea: nameTextarea($2),
@@ -404,6 +431,7 @@ stmt:
 	// `include name`
 |	INCLUDE_IDENTIFIER dotted_identifier
 	{
+		semanticName(yylex, $2, "class", "")
 		$$.stmt = &ast.StmtInclude{
 			Name:         $2.str,
 			NameTextarea: nameTextarea($2),
@@ -413,6 +441,7 @@ stmt:
 	// `include name(...)`
 |	INCLUDE_IDENTIFIER dotted_identifier OPEN_PAREN callargs CLOSE_PAREN
 	{
+		semanticName(yylex, $2, "class", "")
 		$$.stmt = &ast.StmtInclude{
 			Name:         $2.str,
 			NameTextarea: nameTextarea($2),
@@ -424,6 +453,8 @@ stmt:
 	// TODO: should we support: `include name as *`
 |	INCLUDE_IDENTIFIER dotted_identifier AS_IDENTIFIER IDENTIFIER
 	{
+		semanticName(yylex, $2, "class", "")
+		semanticRole(yylex, $4, "class", "declaration")
 		$$.stmt = &ast.StmtInclude{
 			Name:         $2.str,
 			NameTextarea: nameTextarea($2),
@@ -435,6 +466,8 @@ stmt:
 	// TODO: should we support: `include name(...) as *`
 |	INCLUDE_IDENTIFIER dotted_identifier OPEN_PAREN callargs CLOSE_PAREN AS_IDENTIFIER IDENTIFIER
 	{
+		semanticName(yylex, $2, "class", "")
+		semanticRole(yylex, $7, "class", "declaration")
 		$$.stmt = &ast.StmtInclude{
 			Name:         $2.str,
 			NameTextarea: nameTextarea($2),
@@ -446,6 +479,7 @@ stmt:
 	// `import "name"`
 |	IMPORT_IDENTIFIER STRING
 	{
+		semanticRole(yylex, $2, "namespace", "")
 		$$.stmt = &ast.StmtImport{
 			Name: $2.str,
 			//Alias: "",
@@ -455,6 +489,8 @@ stmt:
 	// `import "name" as alias`
 |	IMPORT_IDENTIFIER STRING AS_IDENTIFIER IDENTIFIER
 	{
+		semanticRole(yylex, $2, "namespace", "")
+		semanticRole(yylex, $4, "namespace", "declaration")
 		$$.stmt = &ast.StmtImport{
 			Name:  $2.str,
 			Alias: $4.str,
@@ -464,6 +500,7 @@ stmt:
 	// `import "name" as *`
 |	IMPORT_IDENTIFIER STRING AS_IDENTIFIER MULTIPLY
 	{
+		semanticRole(yylex, $2, "namespace", "")
 		$$.stmt = &ast.StmtImport{
 			Name:  $2.str,
 			Alias: $4.str,
@@ -489,6 +526,7 @@ expr:
 	}
 |	STRING
 	{
+		semanticInterpolation(yylex, $1)
 		$$.expr = &ast.ExprStr{
 			V: $1.str,
 		}
@@ -803,6 +841,7 @@ struct_single_fields:
 struct_single_field:
 	IDENTIFIER ROCKET expr
 	{
+		semanticRole(yylex, $1, "property", "")
 		$$.structField = &ast.ExprStructField{
 			Name:  $1.str,
 			Value: $3.expr,
@@ -845,6 +884,7 @@ struct_multi_fields:
 struct_multi_field:
 	IDENTIFIER ROCKET expr COMMA NEWLINE
 	{
+		semanticRole(yylex, $1, "property", "")
 		posLast(yylex, yyDollar) // our pos
 		$$.structField = &ast.ExprStructField{
 			Name:  $1.str,
@@ -862,6 +902,7 @@ call:
 	// iter.map(...)
 	dotted_identifier OPEN_PAREN callargs CLOSE_PAREN
 	{
+		semanticName(yylex, $1, "function", "")
 		$$.expr = &ast.ExprCall{
 			Name:         $1.str,
 			NameTextarea: nameTextarea($1),
@@ -1095,6 +1136,7 @@ call:
 	// `$foo->field`
 |	expr ARROW IDENTIFIER %prec STRUCT_LOOKUP
 	{
+		semanticRole(yylex, $3, "property", "")
 		$$.expr = &ast.ExprCall{
 			Name: funcs.StructLookupFuncName,
 			Args: []interfaces.Expr{
@@ -1114,6 +1156,7 @@ call:
 	// struct type at compile time, it is not a runtime error to catch.
 |	expr ARROW IDENTIFIER EXCEPT expr
 	{
+		semanticRole(yylex, $3, "property", "")
 		$$.expr = &ast.ExprCall{
 			Name: funcs.StructLookupOptionalFuncName,
 			Args: []interfaces.Expr{
@@ -1382,6 +1425,7 @@ arg:
 	// `$x`
 	var_identifier
 	{
+		semanticName(yylex, $1, "parameter", "declaration")
 		$$.arg = &interfaces.Arg{
 			Name: $1.str,
 		}
@@ -1390,6 +1434,7 @@ arg:
 	// `$x <type>`
 |	var_identifier type
 	{
+		semanticName(yylex, $1, "parameter", "declaration")
 		$$.arg = &interfaces.Arg{
 			Name: $1.str,
 			Type: $2.typ,
@@ -1401,6 +1446,7 @@ bind:
 	// `$s = "hey"`
 	var_identifier EQUALS expr
 	{
+		semanticName(yylex, $1, "variable", "declaration")
 		$$.stmt = &ast.StmtBind{
 			Ident: $1.str,
 			Value: $3.expr,
@@ -1411,6 +1457,7 @@ bind:
 	// `$x int = if true { 42 } else { 13 }`
 |	var_identifier type EQUALS expr
 	{
+		semanticName(yylex, $1, "variable", "declaration")
 		var expr interfaces.Expr = $4.expr
 		// XXX: We still need to do this for now it seems...
 		if err := expr.SetType($2.typ); err != nil {
@@ -1433,6 +1480,7 @@ panic:
 	//}`
 	PANIC_IDENTIFIER OPEN_PAREN callargs CLOSE_PAREN
 	{
+		semanticRole(yylex, $1, "function", "")
 		funcName := $1.str // funcs.PanicFuncName
 		if len($3.exprs) == 2 {
 			funcName = funcs.PanicDebugFuncName
@@ -1520,6 +1568,7 @@ resource:
 	// `file "/tmp/hello" { ... }` or `aws:ec2 "/tmp/hello" { ... }`
 	colon_identifier expr OPEN_CURLY resource_body CLOSE_CURLY
 	{
+		semanticName(yylex, $1, "class", "")
 		$$.stmt = &ast.StmtRes{
 			Kind:     $1.str,
 			Name:     $2.expr,
@@ -1580,10 +1629,16 @@ resource_body:
 		// newline!
 		$$.resContents = $1.resContents
 	}
+|	resource_body syntax_error NEWLINE
+	{
+		$$.resContents = $1.resContents
+		Errflag = 0
+	}
 ;
 resource_field:
 	IDENTIFIER ROCKET expr COMMA
 	{
+		semanticRole(yylex, $1, "property", "")
 		$$.resField = &ast.StmtResField{
 			Field: $1.str,
 			Value: $3.expr,
@@ -1595,6 +1650,7 @@ conditional_resource_field:
 	// content => $present ?: "hello",
 	IDENTIFIER ROCKET expr ELVIS expr COMMA
 	{
+		semanticRole(yylex, $1, "property", "")
 		$$.resField = &ast.StmtResField{
 			Field:     $1.str,
 			Value:     $5.expr,
@@ -1607,6 +1663,7 @@ resource_edge:
 	// Before => Test["t1"],
 	CAPITALIZED_IDENTIFIER ROCKET edge_half COMMA
 	{
+		semanticRole(yylex, $1, "property", "")
 		$$.resEdge = &ast.StmtResEdge{
 			Property: $1.str,
 			EdgeHalf: $3.edgeHalf,
@@ -1618,6 +1675,7 @@ conditional_resource_edge:
 	// Before => $present ?: Test["t1"],
 	CAPITALIZED_IDENTIFIER ROCKET expr ELVIS edge_half COMMA
 	{
+		semanticRole(yylex, $1, "property", "")
 		$$.resEdge = &ast.StmtResEdge{
 			Property:  $1.str,
 			EdgeHalf:  $5.edgeHalf,
@@ -1630,6 +1688,8 @@ resource_meta:
 	// Meta:noop => true,
 	CAPITALIZED_IDENTIFIER COLON IDENTIFIER ROCKET expr COMMA
 	{
+		semanticRole(yylex, $1, "namespace", "")
+		semanticRole(yylex, $3, "property", "")
 		if strings.ToLower($1.str) != strings.ToLower(ast.MetaField) {
 			// this will ultimately cause a parser error to occur...
 			yylex.Error(fmt.Sprintf("%s: %s", ErrParseResFieldInvalid, $1.str))
@@ -1645,6 +1705,8 @@ conditional_resource_meta:
 	// Meta:limit => $present ?: 4,
 	CAPITALIZED_IDENTIFIER COLON IDENTIFIER ROCKET expr ELVIS expr COMMA
 	{
+		semanticRole(yylex, $1, "namespace", "")
+		semanticRole(yylex, $3, "property", "")
 		posLast(yylex, yyDollar) // our pos
 		if strings.ToLower($1.str) != strings.ToLower(ast.MetaField) {
 			// this will ultimately cause a parser error to occur...
@@ -1662,6 +1724,7 @@ resource_meta_struct:
 	// Meta => struct{meta => true, retry => 3},
 	CAPITALIZED_IDENTIFIER ROCKET expr COMMA
 	{
+		semanticRole(yylex, $1, "property", "")
 		if strings.ToLower($1.str) != strings.ToLower(ast.MetaField) {
 			// this will ultimately cause a parser error to occur...
 			yylex.Error(fmt.Sprintf("%s: %s", ErrParseResFieldInvalid, $1.str))
@@ -1677,6 +1740,7 @@ conditional_resource_meta_struct:
 	// Meta => $present ?: struct{poll => 60, sema => ["foo:1", "bar:3"]},
 	CAPITALIZED_IDENTIFIER ROCKET expr ELVIS expr COMMA
 	{
+		semanticRole(yylex, $1, "property", "")
 		if strings.ToLower($1.str) != strings.ToLower(ast.MetaField) {
 			// this will ultimately cause a parser error to occur...
 			yylex.Error(fmt.Sprintf("%s: %s", ErrParseResFieldInvalid, $1.str))
@@ -1746,6 +1810,7 @@ edge_half_sendrecv:
 	// eg: Test["t1"].foo_send
 	capitalized_res_identifier OPEN_BRACK expr CLOSE_BRACK DOT IDENTIFIER
 	{
+		semanticRole(yylex, $6, "property", "")
 		$$.edgeHalf = &ast.StmtEdgeHalf{
 			Kind: $1.str,
 			Name: $3.expr,
@@ -1784,18 +1849,21 @@ type:
 |	MAP_IDENTIFIER OPEN_CURLY type COLON type CLOSE_CURLY
 	// map: map{str: int} or map{str: []int}
 	{
+		semanticRole(yylex, $1, "type", "")
 		posLast(yylex, yyDollar) // our pos
 		$$.typ = types.NewType(fmt.Sprintf("map{%s: %s}", $3.typ.String(), $5.typ.String()))
 	}
 |	STRUCT_IDENTIFIER OPEN_CURLY CLOSE_CURLY
 	// struct: struct{}
 	{
+		semanticRole(yylex, $1, "type", "")
 		posLast(yylex, yyDollar) // our pos
 		$$.typ = types.NewType(fmt.Sprintf("%s{}", $1.str))
 	}
 |	STRUCT_IDENTIFIER OPEN_CURLY type_struct_fields CLOSE_CURLY
 	// struct: struct{a bool} or struct{a bool; bb int}
 	{
+		semanticRole(yylex, $1, "type", "")
 		posLast(yylex, yyDollar) // our pos
 
 		names := make(map[string]struct{})
@@ -1819,6 +1887,7 @@ type:
 	// XXX: should we allow named args in the type signature?
 	// func: func() float or func(bool) str or func(a bool, bb int) float
 	{
+		semanticRole(yylex, $1, "type", "")
 		posLast(yylex, yyDollar) // our pos
 
 		m := make(map[string]*types.Type)
@@ -1881,6 +1950,7 @@ type_struct_fields:
 type_struct_field:
 	IDENTIFIER type
 	{
+		semanticRole(yylex, $1, "property", "declaration")
 		posLast(yylex, yyDollar) // our pos
 		$$.arg = &interfaces.Arg{ // reuse the Arg struct
 			Name: $1.str,
@@ -1982,6 +2052,7 @@ type_func_arg:
 	// XXX: should we allow specifying the arg name here?
 |	var_identifier type
 	{
+		semanticName(yylex, $1, "parameter", "declaration")
 		$$.arg = &interfaces.Arg{
 			Name: $1.str,
 			Type: $2.typ,
@@ -2011,6 +2082,7 @@ var_identifier:
 	// eg: $ foo (dollar prefix + identifier)
 	DOLLAR undotted_identifier
 	{
+		semanticRole(yylex, $2, "variable", "")
 		posLast(yylex, yyDollar) // our pos
 		$$.str = $2.str // don't include the leading $
 		$$.endRow = $2.endRow // propagate end position from identifier
@@ -2027,6 +2099,7 @@ colon_identifier:
 	// eg: `foo:bar` (used in `docker:image` or `class base:inner:deeper`)
 |	colon_identifier COLON IDENTIFIER
 	{
+		semanticName(yylex, $1, "namespace", "")
 		posLast(yylex, yyDollar) // our pos
 		$$.str = $1.str + $2.str + $3.str
 		$$.endRow = $3.endRow
@@ -2041,6 +2114,7 @@ dotted_identifier:
 	}
 |	dotted_identifier DOT undotted_identifier
 	{
+		semanticName(yylex, $1, "namespace", "")
 		posLast(yylex, yyDollar) // our pos
 		$$.str = $1.str + interfaces.ModuleSep + $3.str
 		$$.endRow = $3.endRow
@@ -2052,6 +2126,7 @@ dotted_var_identifier:
 	// eg: $ foo.bar.baz (dollar prefix + dotted identifier)
 	DOLLAR dotted_identifier
 	{
+		semanticName(yylex, $2, "variable", "")
 		posLast(yylex, yyDollar) // our pos
 		$$.str = $2.str // don't include the leading $
 		$$.endRow = $2.endRow // propagate end position from identifier
@@ -2061,13 +2136,18 @@ dotted_var_identifier:
 capitalized_res_identifier:
 	CAPITALIZED_IDENTIFIER
 	{
+		semanticRole(yylex, $1, "class", "")
 		posLast(yylex, yyDollar) // our pos
 		$$.str = $1.str
 	}
 |	capitalized_res_identifier COLON CAPITALIZED_IDENTIFIER
 	{
+		semanticName(yylex, $1, "namespace", "")
+		semanticRole(yylex, $3, "class", "")
 		posLast(yylex, yyDollar) // our pos
 		$$.str = $1.str + $2.str + $3.str
+		$$.endRow = $3.endRow
+		$$.endCol = $3.endCol
 	}
 ;
 // opt_newlines consumes zero or more NEWLINE tokens and produces nothing. It is

@@ -75,13 +75,6 @@ func inputPath(uri string) string {
 	return path.Clean(filename)
 }
 
-func inputDiagnostics(filename, text string) []diagnostic {
-	if path.Base(filename) == interfaces.MetadataFilename {
-		return nil // YAML is a compiler input, not an MCL source buffer.
-	}
-	return syntaxDiagnostics(text)
-}
-
 type referenceSnapshot struct {
 	files       map[string]string
 	uris        map[string]string
