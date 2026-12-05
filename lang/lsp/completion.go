@@ -114,6 +114,8 @@ func (s *server) complete(ctx context.Context, uri string, pos position) []compl
 	switch {
 	case c.Import:
 		workspace.importPaths(&out)
+	case c.MetaProperty:
+		out.resourceMetaProperties()
 	case c.FieldKind != "":
 		out.resourceFields()
 	default:
@@ -202,9 +204,7 @@ func (o *completionItems) resourceKinds() {
 		if o.context.CapitalizedKind {
 			parts := strings.Split(name, interfaces.ClassSep)
 			for i, part := range parts {
-				if first, size := utf8.DecodeRuneInString(part); size > 0 && first >= 'a' && first <= 'z' {
-					parts[i] = string(first-'a'+'A') + part[size:]
-				}
+				parts[i] = capitalizedCompletionIdentifier(part)
 			}
 			name = strings.Join(parts, interfaces.ClassSep)
 		}
@@ -214,16 +214,42 @@ func (o *completionItems) resourceKinds() {
 	}
 }
 
+func capitalizedCompletionIdentifier(name string) string {
+	if first, size := utf8.DecodeRuneInString(name); size > 0 && first >= 'a' && first <= 'z' {
+		return string(first-'a'+'A') + name[size:]
+	}
+	return name
+}
+
 func (o *completionItems) resourceFields() {
-	kind := o.context.FieldKind
-	fields, err := engineUtil.LangFieldNameToStructFieldName(kind)
+	meta := capitalizedCompletionIdentifier(ast.MetaField)
+	switch o.context.FieldDelimiter {
+	case ":":
+		o.add(meta+":", meta, meta, completionModule, "resource metaparameters")
+		return
+	case "":
+		o.add(meta+":", meta, meta+":", completionModule, "resource metaparameters")
+	}
+	o.add(meta, meta, meta, completionProperty, ast.ResourceMetaType().String())
+	for field := range ast.ResourceEdgeFields {
+		name := capitalizedCompletionIdentifier(field)
+		o.add(name, name, name, completionProperty, "resource relationship")
+	}
+	fields, err := engineUtil.LangFieldNameToStructType(o.context.FieldKind)
 	if err != nil {
 		return
 	}
-	types, _ := engineUtil.LangFieldNameToStructType(kind)
-	for name := range fields {
+	for name, typ := range fields {
+		if !o.context.UsedFields[name] && parser.IsResourceFieldIdentifier(name) {
+			o.add(name, name, name, completionProperty, typ.String())
+		}
+	}
+}
+
+func (o *completionItems) resourceMetaProperties() {
+	for name, typ := range ast.ResourceMetaType().Map {
 		if !o.context.UsedFields[name] {
-			o.add(name, name, name, completionProperty, completionType(types[name], kind+" field"))
+			o.add(name, name, name, completionProperty, typ.String())
 		}
 	}
 }

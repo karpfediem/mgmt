@@ -99,6 +99,7 @@ type lexParseAST struct {
 	tokens     *tokenCollector
 	holes      []TokenSpan
 	completion *completionCapture
+	metaFields *resourceMetaCollector
 
 	// The first syntax error ends an ordinary parse. Remember the same
 	// error in editor mode, where yacc resumes at a statement boundary.
@@ -133,17 +134,37 @@ func LexParseWithComments(input io.Reader) (interfaces.Stmt, []*interfaces.Comme
 // LexParse, with an implicit final newline for documents that lack one.
 // On error the AST is nil, but token classification continues where possible.
 func LexParseWithSemanticTokens(source string) (interfaces.Stmt, []TokenSpan, error) {
-	var input io.Reader = strings.NewReader(source)
-	if source != "" && source[len(source)-1] != '\n' {
-		input = io.MultiReader(input, strings.NewReader("\n"))
-	}
 	lp := &lexParseAST{tokens: &tokenCollector{source: source}}
-	err := runLexParse(input, lp)
+	err := runLexParse(editorInput(source), lp)
 	spans := lp.semanticSpans()
 	if err != nil {
 		return nil, spans, err
 	}
 	return lp.ast, spans, nil
+}
+
+// LexParseEditorSpans collects parsed resource meta fields and, when requested,
+// semantic tokens in the same pass used to check the document's syntax.
+func LexParseEditorSpans(source string, semantic bool) ([]TokenSpan, []ResourceMetaSpan, error) {
+	meta := &resourceMetaCollector{source: source}
+	lp := &lexParseAST{metaFields: meta}
+	if semantic {
+		lp.tokens = &tokenCollector{source: source}
+	}
+	err := runLexParse(editorInput(source), lp)
+	var tokens []TokenSpan
+	if semantic {
+		tokens = lp.semanticSpans()
+	}
+	return tokens, meta.spans, err
+}
+
+func editorInput(source string) io.Reader {
+	input := strings.NewReader(source)
+	if source != "" && source[len(source)-1] != '\n' {
+		return io.MultiReader(input, strings.NewReader("\n"))
+	}
+	return input
 }
 
 func runLexParse(input io.Reader, lp *lexParseAST) error {

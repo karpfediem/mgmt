@@ -48,9 +48,12 @@ type TokenSpan struct {
 type tokenCollector struct {
 	source string
 	spans  []TokenSpan
+	cursor sourceCursor
+}
 
-	// The lexer delivers matches in source order. Keep the start of the
-	// most recent match rather than rescanning the source for each position.
+type sourceCursor struct {
+	// Positions arrive in source order. Keep the last match so the
+	// next conversion does not need to rescan the prefix.
 	row, col, offset int
 }
 
@@ -71,19 +74,23 @@ func (yylex *Lexer) recordToken(terminal int) {
 	}
 }
 
-func (c *tokenCollector) record(terminal, row, col int, matched string) {
+func (c *sourceCursor) advance(source string, row, col int) int {
 	for c.row < row {
-		c.offset += strings.IndexByte(c.source[c.offset:], '\n') + 1
+		c.offset += strings.IndexByte(source[c.offset:], '\n') + 1
 		c.row++
 		c.col = 0
 	}
 	for c.col < col {
-		_, size := utf8.DecodeRuneInString(c.source[c.offset:])
+		_, size := utf8.DecodeRuneInString(source[c.offset:])
 		c.offset += size
 		c.col++
 	}
 
-	start := c.offset
+	return c.offset
+}
+
+func (c *tokenCollector) record(terminal, row, col int, matched string) {
+	start := c.cursor.advance(c.source, row, col)
 	if start == len(c.source) {
 		return // A synthetic final newline has no span in the original text.
 	}

@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -188,6 +189,26 @@ const (
 	// programming error.
 	ErrFuncPointerNil = util.Error("missing func pointer for table")
 )
+
+var resourceMetaType = types.NewType("struct{noop bool; retry int; retryreset bool; delay int; timeout int; poll int; limit float; burst int; reset bool; sema []str; rewatch bool; realize bool; dollar bool; hidden bool; export []str; async bool; reverse bool; autoedge bool; autogroup bool}")
+
+// ResourceMetaType returns the compiler's ordered schema for resource
+// metaparameters, also used to type-check the aggregate Meta field. The
+// returned type is shared and must not be modified.
+func ResourceMetaType() *types.Type {
+	return resourceMetaType
+}
+
+var resourceEdgeFields = [...]string{EdgeNotify, EdgeBefore, EdgeListen, EdgeDepend}
+
+// ResourceEdgeFields yields the language's resource relationship properties.
+func ResourceEdgeFields(yield func(string) bool) {
+	for _, field := range resourceEdgeFields {
+		if !yield(field) {
+			return
+		}
+	}
+}
 
 var (
 	// orderingGraphSingleton is used for debugging the ordering graph.
@@ -2004,7 +2025,7 @@ func (obj *StmtResEdge) Init(data *interfaces.Data) error {
 	if obj.Property == "" {
 		return fmt.Errorf("res edge property is empty")
 	}
-	if obj.Property != EdgeNotify && obj.Property != EdgeBefore && obj.Property != EdgeListen && obj.Property != EdgeDepend {
+	if !slices.Contains(resourceEdgeFields[:], obj.Property) {
 		return fmt.Errorf("invalid property: `%s`", obj.Property)
 	}
 
@@ -2244,30 +2265,7 @@ func (obj *StmtResMeta) Init(data *interfaces.Data) error {
 		return fmt.Errorf("res meta property is empty")
 	}
 
-	switch p := strings.ToLower(obj.Property); p {
-	// TODO: we could add these fields dynamically if we were fancy!
-	case "noop":
-	case "retry":
-	case "retryreset":
-	case "delay":
-	case "timeout":
-	case "poll":
-	case "limit":
-	case "burst":
-	case "reset":
-	case "sema":
-	case "rewatch":
-	case "realize":
-	case "dollar":
-	case "hidden":
-	case "export":
-	case "async":
-	case "reverse":
-	case "autoedge":
-	case "autogroup":
-	case MetaField:
-
-	default:
+	if p := strings.ToLower(obj.Property); p != MetaField && resourceMetaType.Map[p] == nil {
 		return fmt.Errorf("invalid property: `%s`", obj.Property)
 	}
 
@@ -2421,85 +2419,13 @@ func (obj *StmtResMeta) TypeCheck(kind string) ([]*interfaces.UnificationInvaria
 		invariants = append(invariants, invar)
 	}
 
-	var typExpr *types.Type
-	//typExpr = &types.Type{
-	//	Kind: types.KindUnification,
-	//	Uni:  types.NewElem(), // unification variable, eg: ?1
-	//}
-
-	// add additional invariants based on what's in obj.Property !!!
-	switch p := strings.ToLower(obj.Property); p {
-	// TODO: we could add these fields dynamically if we were fancy!
-	case "noop":
-		typExpr = types.TypeBool
-
-	case "retry":
-		typExpr = types.TypeInt
-
-	case "retryreset":
-		typExpr = types.TypeBool
-
-	case "delay":
-		typExpr = types.TypeInt
-
-	case "timeout":
-		typExpr = types.TypeInt
-
-	case "poll":
-		typExpr = types.TypeInt
-
-	case "limit": // rate.Limit
-		typExpr = types.TypeFloat
-
-	case "burst":
-		typExpr = types.TypeInt
-
-	case "reset":
-		typExpr = types.TypeBool
-
-	case "sema":
-		typExpr = types.TypeListStr
-
-	case "rewatch":
-		typExpr = types.TypeBool
-
-	case "realize":
-		typExpr = types.TypeBool
-
-	case "dollar":
-		typExpr = types.TypeBool
-
-	case "hidden":
-		typExpr = types.TypeBool
-
-	case "export":
-		typExpr = types.TypeListStr
-
-	case "async":
-		typExpr = types.TypeBool
-
-	case "reverse":
-		// TODO: We might want more parameters about how to reverse.
-		typExpr = types.TypeBool
-
-	case "autoedge":
-		typExpr = types.TypeBool
-
-	case "autogroup":
-		typExpr = types.TypeBool
-
-	// autoedge and autogroup aren't part of the `MetaRes` interface, but we
-	// can merge them in here for simplicity in the public user interface...
-	case MetaField:
-		// FIXME: allow partial subsets of this struct, and in any order
-		// FIXME: we might need an updated unification engine to do this
-		wrap := func(reverse *types.Type) *types.Type {
-			return types.NewType(fmt.Sprintf("struct{noop bool; retry int; retryreset bool; delay int; timeout int; poll int; limit float; burst int; reset bool; sema []str; rewatch bool; realize bool; dollar bool; hidden bool; export []str; async bool; reverse %s; autoedge bool; autogroup bool}", reverse.String()))
-		}
-		// TODO: We might want more parameters about how to reverse.
-		typExpr = wrap(types.TypeBool)
-
-	default:
+	p := strings.ToLower(obj.Property)
+	typExpr := resourceMetaType.Map[p]
+	if p == MetaField {
+		// The aggregate form currently requires the complete, ordered schema.
+		typExpr = resourceMetaType
+	}
+	if typExpr == nil {
 		return nil, fmt.Errorf("unknown property: %s", p)
 	}
 

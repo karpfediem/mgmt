@@ -39,6 +39,8 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"unicode/utf8"
+
+	"github.com/purpleidea/mgmt/lang/parser"
 )
 
 const (
@@ -133,6 +135,7 @@ type openDocument struct {
 	text         string
 	version      int32
 	semanticData []uint32
+	metaFields   []parser.ResourceMetaSpan
 }
 
 type documentChange struct {
@@ -263,7 +266,7 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 				HoverProvider:          true,
 				ReferencesProvider:     true,
 				SemanticTokensProvider: s.semanticTokens,
-				CompletionProvider:     completionOptions{TriggerCharacters: []string{"$", ".", `"`}},
+				CompletionProvider:     completionOptions{TriggerCharacters: []string{"$", ".", ":", `"`}},
 				DocumentFormatting:     true,
 				RenameProvider:         renameOptions{PrepareProvider: true},
 			},
@@ -412,7 +415,8 @@ func (s *server) notify(method string, params json.RawMessage) error {
 }
 
 func (s *server) updateDocument(uri string, doc openDocument) error {
-	diagnostics, tokens := analyzeInput(doc.path, doc.text, s.semanticTokens != nil)
+	diagnostics, tokens, metaFields := analyzeInput(doc.path, doc.text, s.semanticTokens != nil)
+	doc.metaFields = metaFields
 	if s.semanticTokens != nil {
 		doc.semanticData = s.semanticTokens.encode(doc.text, tokens)
 	}

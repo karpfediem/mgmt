@@ -32,7 +32,6 @@ package lsp
 import (
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"path"
 	"strings"
@@ -58,13 +57,13 @@ type diagnostic struct {
 	Message  string      `json:"message"`
 }
 
-func analyzeInput(filename, text string, semantic bool) ([]diagnostic, []parser.TokenSpan) {
+func analyzeInput(filename, text string, semantic bool) ([]diagnostic, []parser.TokenSpan, []parser.ResourceMetaSpan) {
 	if path.Base(filename) == interfaces.MetadataFilename {
-		return nil, nil // YAML is a compiler input, not an MCL source buffer.
+		return nil, nil, nil // YAML is a compiler input, not an MCL source buffer.
 	}
-	tokens, err := parseDocument(text, semantic)
+	tokens, metaFields, err := parseDocument(text, semantic)
 	if err == nil {
-		return nil, tokens
+		return nil, tokens, metaFields
 	}
 
 	var d diagnostic
@@ -73,7 +72,7 @@ func analyzeInput(filename, text string, semantic bool) ([]diagnostic, []parser.
 	var parseErr *parser.LexParseErr
 	if !errors.As(err, &parseErr) {
 		d.Message = err.Error()
-		return []diagnostic{d}, tokens
+		return []diagnostic{d}, tokens, metaFields
 	}
 	row, col := parseErr.ErrorPos()
 	if parseErr.Err == parser.ErrParseError && strings.HasPrefix(parseErr.Str, "syntax error: unexpected $end") {
@@ -89,10 +88,10 @@ func analyzeInput(filename, text string, semantic bool) ([]diagnostic, []parser.
 	} else {
 		d.Message = parseErr.Error()
 	}
-	return []diagnostic{d}, tokens
+	return []diagnostic{d}, tokens, metaFields
 }
 
-func parseDocument(text string, semantic bool) (tokens []parser.TokenSpan, err error) {
+func parseDocument(text string, semantic bool) (tokens []parser.TokenSpan, metaFields []parser.ResourceMetaSpan, err error) {
 	// Keep an unexpected parser panic from taking down the editor session.
 	// This recovery surrounds only the upstream parser invocation.
 	defer func() {
@@ -101,21 +100,8 @@ func parseDocument(text string, semantic bool) (tokens []parser.TokenSpan, err e
 		}
 	}()
 
-	// Both calls only build an AST. They do not initialize the language
-	// runtime, resolve imports, read from the URI, or execute the document.
-	if semantic {
-		_, tokens, err = parser.LexParseWithSemanticTokens(text)
-		return tokens, err
-	}
-
-	var in io.Reader = strings.NewReader(text)
-	if len(text) > 0 && text[len(text)-1] != '\n' {
-		// LexParse expects a final LF. Do not copy the document to add one.
-		in = io.MultiReader(in, strings.NewReader("\n"))
-	}
-	// No token collection is needed when the client has not requested it.
-	_, err = parser.LexParse(in)
-	return nil, err
+	// No runtime initialization, import resolution, or file I/O is needed.
+	return parser.LexParseEditorSpans(text, semantic)
 }
 
 // parserRange converts nex's LF-delimited, rune-based coordinates to LSP's

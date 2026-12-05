@@ -36,6 +36,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/purpleidea/mgmt/lang/ast"
 )
 
 func TestServeCompletionGrammar(t *testing.T) {
@@ -50,8 +52,18 @@ func TestServeCompletionGrammar(t *testing.T) {
 		{"function declaration is not a call", "func prior_target() { 1 }\nfunc prior_^", "", "", 0, nil},
 		{"namespaced resource kind", "collect remote:do^", "remote:done", "done", completionClass, nil},
 		{"edge kind", "file \"somewhere\" {\n  Before => Fi^", "File", "File", completionClass, nil},
+		{"resource edge key", "file \"somewhere\" {\n  Bef^", "Before", "Before", completionProperty, []string{"before"}},
+		{"resource namespace key", "file \"somewhere\" {\n  Me^", "Meta:", "Meta:", completionModule, nil},
+		{"resource namespace retains colon", `file "somewhere" { M^eta:hidden => true, }`, "Meta:", "Meta", completionModule, []string{"Meta"}},
+		{"resource aggregate key", `file "somewhere" { Me^ta => struct{}, }`, "Meta", "Meta", completionProperty, []string{"Meta:"}},
+		{"resource fields must type check and parse", `test "somewhere" { ^ }`, "int8", "int8", completionProperty, []string{"int", "bool", "str", "complex128"}},
 		{"resource field", "file \"somewhere\" {\n  content => \"serial\",\n  ^", "state", "state", completionProperty, []string{"content", "import"}},
 		{"value is not a field", "file \"somewhere\" {\n  state => ^", "true", "true", completionKeyword, []string{"state", "content"}},
+		{"metaparam value is an expression", `file "somewhere" { Meta:hidden => ^`, "true", "true", completionKeyword, []string{"hidden", "Meta:", "state"}},
+		{"lowercase meta is not a namespace", `file "somewhere" { meta:^`, "", "", 0, nil},
+		{"capitalize only the namespace", `file "somewhere" { Meta:Hi^`, "", "", 0, nil},
+		{"invalid resource namespace", `file "somewhere" { Before:^`, "", "", 0, nil},
+		{"struct keys are not resource fields", `file "somewhere" { content => struct{ ^ }, }`, "", "", 0, nil},
 		{"closed import string", `import "golang/str^ings"`, "golang/strings", "golang/strings", completionModule, nil},
 		{"unclosed import string", `import "golang/str^`, "golang/strings", `golang/strings"`, completionModule, nil},
 		{"ordinary string", `$subject = "golang/str^ings"`, "", "", 0, nil},
@@ -85,6 +97,43 @@ func TestServeCompletionEditsUTF16WholeComponent(t *testing.T) {
 	if item.TextEdit != want || item.FilterText != "state" {
 		t.Errorf("want %+v, got %+v", want, item)
 	}
+}
+
+func TestServeCompletionResourceMeta(t *testing.T) {
+	const uri = "untitled:ResourceMetaCompletion"
+	query := func(marked string) []completionItem {
+		t.Helper()
+		text, pos := completionTestCursor(t, marked)
+		reply := serveReferenceSession(t, openReferenceDocument(uri, 1, text), completionQuery("meta", uri, pos))["meta"]
+		return completionTestItems(t, reply)
+	}
+
+	all := query(`file "x" { Meta:^`)
+	schema := ast.ResourceMetaType()
+	if len(all) != len(schema.Map) {
+		t.Fatalf("want only the complete compiler metaparameter schema, got %+v", all)
+	}
+	for _, item := range all {
+		want := schema.Map[item.Label]
+		if want == nil || item.Kind != completionProperty || item.Detail != want.String() || item.TextEdit.NewText != item.Label {
+			t.Errorf("not a supported metaparameter completion: %+v", item)
+		}
+	}
+	needCompletionItem(t, all, "export", completionProperty)
+	needCompletionItem(t, all, "timeout", completionProperty)
+
+	// A complete property is still offered while replacing it; the colon,
+	// neighboring whitespace, and the trailing portion of the line survive.
+	items := query(`collect file "é😀" { Meta : hi^dden => true, }`)
+	item := needCompletionItem(t, items, "hidden", completionProperty)
+	want := textEdit{Range: sourceRange{Start: position{0, 28}, End: position{0, 34}}, NewText: "hidden"}
+	if len(items) != 1 || item.FilterText != "hidden" || item.Detail != "bool" || item.TextEdit != want {
+		t.Fatalf("unexpected collect meta completion: %+v; wanted edit %+v", items, want)
+	}
+
+	used := query("file \"x\" {\n  Meta:noop => true,\n  Meta:^\n  Meta:retry => 3,\n}")
+	needCompletionItem(t, used, "hidden", completionProperty)
+	absentCompletions(t, used, "noop", "retry", "state")
 }
 
 func TestServeCompletionLexicalScope(t *testing.T) {

@@ -36,11 +36,14 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/purpleidea/mgmt/lang/analysis"
+	"github.com/purpleidea/mgmt/lang/ast"
 	"github.com/purpleidea/mgmt/lang/interfaces"
+	"github.com/purpleidea/mgmt/lang/parser"
 )
 
 // localFilePath decodes a local file URI without consulting the filesystem.
@@ -140,6 +143,7 @@ type markupContent struct {
 
 type hover struct {
 	Contents markupContent `json:"contents"`
+	Range    *sourceRange  `json:"range,omitempty"`
 }
 
 func (s *server) referenceRequest(ctx context.Context, method string, id, params json.RawMessage) error {
@@ -190,11 +194,26 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 	if snapshot.ambiguous[filename] {
 		return nil, nil
 	}
+	doc, open := s.documents[uri]
+	isHover := method == "textDocument/hover"
+	if isHover && open {
+		if result := resourceMetaHover(doc.text, doc.metaFields, pos); result != nil {
+			return result, nil
+		}
+	}
 	if len(s.roots) != 0 {
 		workspace := s.workspace.candidates(ctx, s.roots, snapshot.files, snapshot.ambiguous, filename)
 		if workspace != nil {
 			if workspace.incomplete {
 				return nil, &responseError{Code: codeRequestFailed, Message: "Workspace analysis limit exceeded"}
+			}
+			if isHover && !open {
+				if text, found := workspace.sources[filename]; found {
+					_, metaFields, _ := parseDocument(text, false)
+					if result := resourceMetaHover(text, metaFields, pos); result != nil {
+						return result, nil
+					}
+				}
 			}
 			return workspaceReference(ctx, workspace, method, filename, pos, includeDeclaration), nil
 		}
@@ -202,7 +221,6 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 	if snapshot.uris[filename] != uri {
 		return nil, nil
 	}
-	doc := s.documents[uri]
 	offset, ok := offsetAt(doc.text, pos)
 	if !ok {
 		return nil, nil
@@ -391,6 +409,45 @@ func typeHover(typ string) any {
 		return nil
 	}
 	return hover{Contents: markupContent{Kind: "plaintext", Value: typ}}
+}
+
+func resourceMetaHover(text string, fields []parser.ResourceMetaSpan, pos position) *hover {
+	if len(fields) == 0 {
+		return nil
+	}
+	offset, ok := offsetAt(text, pos)
+	if !ok {
+		return nil
+	}
+	i := sort.Search(len(fields), func(i int) bool { return fields[i].KeyEnd > offset })
+	if i == len(fields) {
+		return nil
+	}
+	field := fields[i]
+	start, end := field.KeyStart, field.KeyEnd
+	if offset < start {
+		start, end = field.NamespaceStart, field.NamespaceEnd
+	}
+	if offset < start || offset >= end {
+		return nil
+	}
+	name := strings.ToLower(field.Property)
+	typ := ast.ResourceMetaType().Map[name]
+	if typ == nil {
+		return nil
+	}
+	// Meta identifiers are ASCII, so these short byte deltas are also
+	// UTF-16 column deltas even when the line contains Unicode.
+	return &hover{
+		Contents: markupContent{
+			Kind:  "markdown",
+			Value: "```mcl\nMeta:" + name + "\n```\n\n**Kind:** Resource meta-parameter\n\n**Type:** `" + typ.String() + "`",
+		},
+		Range: &sourceRange{
+			Start: position{pos.Line, pos.Character + start - offset},
+			End:   position{pos.Line, pos.Character + end - offset},
+		},
+	}
 }
 
 func locationAt(uri, text string, span analysis.Span, previous int, pos position) location {

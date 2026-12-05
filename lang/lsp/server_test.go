@@ -107,6 +107,9 @@ func TestServeLifecycle(t *testing.T) {
 		init.Capabilities.SemanticTokensProvider != nil {
 		t.Fatalf("unexpected initialize response: %+v", replies[1])
 	}
+	if !slices.Contains(init.Capabilities.CompletionProvider.TriggerCharacters, ":") {
+		t.Fatalf("missing colon completion trigger: %+v", init.Capabilities.CompletionProvider)
+	}
 
 	open := checkDiagnostics(t, replies[2], "untitled:MCL", "1")
 	if len(open) != 1 || open[0].Range != (sourceRange{Start: position{0, 11}, End: position{0, 12}}) ||
@@ -146,6 +149,57 @@ func TestServeVariableReferences(t *testing.T) {
 	checkReferenceHover(t, replies["outer-type"], "bool")
 	checkReferenceNull(t, replies["split-surrogate"])
 	checkReferenceNull(t, replies["not-variable"])
+}
+
+func TestServeResourceMetaHover(t *testing.T) {
+	const uri = "file:///references/meta.mcl"
+	const text = `$enabled = true
+print "😀" { Meta : timeout => 1000, Meta:hidden => $enabled ?: true, }
+# Meta:timeout
+print "Meta:hidden" {}
+`
+	replies := serveReferenceSession(t,
+		openReferenceDocument(uri, 1, text),
+		referenceQuery("timeout", "hover", uri, 1, 22),
+		referenceQuery("hidden", "hover", uri, 1, 43),
+		referenceQuery("namespace", "hover", uri, 1, 14),
+		referenceQuery("colon", "hover", uri, 1, 18),
+		referenceQuery("variable", "hover", uri, 1, 54),
+		referenceQuery("comment", "hover", uri, 2, 8),
+		referenceQuery("literal", "hover", uri, 3, 13),
+		changeReferenceDocument(uri, 2, "$enabled = true\nprint \"changed\" { Meta:missing => false, }\n"),
+		referenceQuery("unknown", "hover", uri, 1, 24),
+	)
+	checkMetaHover(t, replies["timeout"], "timeout", "int", 1, 20, 27)
+	checkMetaHover(t, replies["hidden"], "hidden", "bool", 1, 42, 48)
+	checkMetaHover(t, replies["namespace"], "timeout", "int", 1, 13, 17)
+	checkReferenceHover(t, replies["variable"], "bool")
+	for _, id := range []string{"colon", "comment", "literal", "unknown"} {
+		checkReferenceNull(t, replies[id])
+	}
+}
+
+func TestServeWorkspaceResourceMetaHover(t *testing.T) {
+	root := t.TempDir()
+	filename := filepath.Join(root, "main.mcl")
+	writeWorkspaceSource(t, filename, "print \"x\" { Meta:hidden => $missing, }\n")
+	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
+	replies := serveReferenceSessionWithParams(t, params,
+		referenceQuery("hidden", "hover", workspaceTestURI(filename), 0, 18),
+	)
+	checkMetaHover(t, replies["hidden"], "hidden", "bool", 0, 17, 23)
+}
+
+func checkMetaHover(t *testing.T, reply testReply, property, typ string, line, start, end int) {
+	t.Helper()
+	want := sourceRange{Start: position{line, start}, End: position{line, end}}
+	var got hover
+	if err := json.Unmarshal(reply.Result, &got); err != nil || reply.Error != nil ||
+		got.Range == nil || *got.Range != want || got.Contents.Kind != "markdown" ||
+		!strings.Contains(got.Contents.Value, "\nMeta:"+property+"\n") ||
+		!strings.Contains(got.Contents.Value, "**Type:** `"+typ+"`") {
+		t.Errorf("hover %s: want Meta:%s (%s) at %+v, got %s (RPC error: %+v)", reply.ID, property, typ, want, reply.Result, reply.Error)
+	}
 }
 
 func TestServeFindReferences(t *testing.T) {

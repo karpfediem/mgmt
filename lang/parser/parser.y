@@ -1693,6 +1693,8 @@ resource_meta:
 		if strings.ToLower($1.str) != strings.ToLower(ast.MetaField) {
 			// this will ultimately cause a parser error to occur...
 			yylex.Error(fmt.Sprintf("%s: %s", ErrParseResFieldInvalid, $1.str))
+		} else {
+			editorResourceMeta(yylex, $1, $3)
 		}
 		$$.resMeta = &ast.StmtResMeta{
 			Property: $3.str,
@@ -1711,6 +1713,8 @@ conditional_resource_meta:
 		if strings.ToLower($1.str) != strings.ToLower(ast.MetaField) {
 			// this will ultimately cause a parser error to occur...
 			yylex.Error(fmt.Sprintf("%s: %s", ErrParseResFieldInvalid, $1.str))
+		} else {
+			editorResourceMeta(yylex, $1, $3)
 		}
 		$$.resMeta = &ast.StmtResMeta{
 			Property:  $3.str,

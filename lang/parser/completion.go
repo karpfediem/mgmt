@@ -37,6 +37,7 @@ import (
 
 	"github.com/purpleidea/mgmt/lang/ast"
 	"github.com/purpleidea/mgmt/lang/interfaces"
+	langUtil "github.com/purpleidea/mgmt/lang/util"
 )
 
 // CompletionContext describes an editor slot in the native grammar. Start
@@ -57,6 +58,8 @@ type CompletionContext struct {
 	ResourceKind    bool
 	CapitalizedKind bool
 	FieldKind       string
+	MetaProperty    bool
+	FieldDelimiter  string // existing colon or rocket after the key being replaced
 	UsedFields      map[string]bool
 	Scopes          []CompletionScope
 }
@@ -116,6 +119,10 @@ func CompletionAt(source string, offset int) CompletionContext {
 		return c
 	}
 
+	if c.resourceFields(source, stack, lp.ast, lp.tokens.spans[capture.anchor:]) {
+		return c
+	}
+
 	c.Qualifier, before = completionQualifier(source, before, DOT)
 	c.HasDollar = lastTerminal(before) == DOLLAR
 	if !c.HasDollar {
@@ -148,28 +155,62 @@ func CompletionAt(source string, offset int) CompletionContext {
 			c.ResourceKind, c.CapitalizedKind = true, true
 			c.Qualifier, _ = completionQualifier(source, before, COLON)
 		}
-		if stack.accepts(IDENTIFIER, ROCKET) {
-			if kind, fields := stack.resource(); kind != "" {
-				c.FieldKind = kind
-				c.UsedFields = make(map[string]bool)
-				addUsedFields(c.UsedFields, fields, completionPoint{})
+	}
+
+	if c.Variables || c.Functions || c.Classes {
+		c.Scopes = completionScopes(lp.ast, stack, capture.tail, completionPointAt(source, c.Start))
+	}
+	return c
+}
+
+func (c *CompletionContext) resourceFields(source string, stack completionStack, program interfaces.Stmt, after []TokenSpan) bool {
+	// A Meta member has the same IDENTIFIER ROCKET suffix as an ordinary
+	// resource field. Check the already shifted namespace and colon as well.
+	top := len(stack) - 1
+	var namespace yySymType
+	member := stack.at(top, COLON) && stack.at(top-1, CAPITALIZED_IDENTIFIER)
+	if member {
+		namespace = stack[top-1]
+		stack = stack[:top-1]
+	}
+	if !stack.accepts(CAPITALIZED_IDENTIFIER, COLON, IDENTIFIER, ROCKET) {
+		return false
+	}
+	kind, name, fields := stack.resource()
+	if name == nil {
+		return true
+	}
+	point := completionPointAt(source, c.Start)
+	if member {
+		if namespace.str != ast.MetaField {
+			return true // the parser rejects other namespaces in this slot
+		}
+		c.MetaProperty = true
+		point = completionPoint{namespace.row, namespace.col}
+	} else {
+		for _, token := range after {
+			if token.Start < c.End {
+				continue
 			}
+			if token.terminal == COLON || token.terminal == ROCKET {
+				c.FieldDelimiter = source[token.Start:token.End]
+			}
+			break
 		}
 	}
 
-	point := completionPointAt(source, c.Start)
-	if c.Variables || c.Functions || c.Classes {
-		c.Scopes = completionScopes(lp.ast, stack, capture.tail, point)
-	}
-	if c.FieldKind != "" && lp.ast != nil {
-		_ = lp.ast.Apply(func(node interfaces.Node) error {
-			if res, ok := node.(*ast.StmtRes); ok && res.Kind == c.FieldKind && point.in(res) {
-				addUsedFields(c.UsedFields, res.Contents, point)
+	c.FieldKind = kind
+	c.UsedFields = make(map[string]bool)
+	c.addUsedFields(fields, point)
+	if program != nil {
+		_ = program.Apply(func(node interfaces.Node) error {
+			if res, ok := node.(*ast.StmtRes); ok && res.Name == name {
+				c.addUsedFields(res.Contents, point)
 			}
 			return nil
 		})
 	}
-	return c
+	return true
 }
 
 // This is the only hook in the generated parser. Lexing and all reductions,
@@ -224,6 +265,13 @@ func completionWord(terminal int) bool {
 		return true
 	}
 	return slices.ContainsFunc(completionWords[:], func(word completionKeyword) bool { return word.terminal == terminal })
+}
+
+// IsResourceFieldIdentifier reports whether a registered field name can be
+// written as the resource field production's unqualified IDENTIFIER.
+func IsResourceFieldIdentifier(name string) bool {
+	return !strings.ContainsRune(name, '.') && langUtil.ValidateVarName(name) == nil &&
+		!slices.ContainsFunc(completionWords[:], func(word completionKeyword) bool { return word.text == name })
 }
 
 func lastTerminal(tokens []TokenSpan) int {
@@ -309,27 +357,40 @@ func (s completionStack) at(index, terminal int) bool {
 	return index >= 0 && index < len(s) && yyChk[s[index].yys] == int16(yyTok2[terminal-yyPrivate])
 }
 
-func (s completionStack) resource() (string, []ast.StmtResContents) {
+func (s completionStack) resource() (string, interfaces.Expr, []ast.StmtResContents) {
 	for i := len(s) - 1; i >= 2; i-- {
 		if !s.at(i, OPEN_CURLY) {
 			continue
 		}
 		// resource: colon_identifier expr OPEN_CURLY resource_body CLOSE_CURLY
 		if yyChk[s[i-2].yys] < 0 && s[i-2].str != "" && s[i-1].expr != nil {
+			var fields []ast.StmtResContents
 			if i+1 < len(s) {
-				return s[i-2].str, s[i+1].resContents
+				fields = s[i+1].resContents
 			}
-			return s[i-2].str, nil
+			return s[i-2].str, s[i-1].expr, fields
 		}
 		break
 	}
-	return "", nil
+	return "", nil, nil
 }
 
-func addUsedFields(used map[string]bool, contents []ast.StmtResContents, except completionPoint) {
+func (c *CompletionContext) addUsedFields(contents []ast.StmtResContents, except completionPoint) {
 	for _, content := range contents {
-		if field, ok := content.(*ast.StmtResField); ok && completionPointOf(field) != except {
-			used[field.Field] = true
+		if c.MetaProperty {
+			meta, ok := content.(*ast.StmtResMeta)
+			if !ok || completionPointOf(meta) == except {
+				continue
+			}
+			if meta.Property != ast.MetaField {
+				c.UsedFields[meta.Property] = true
+			} else if obj, ok := meta.MetaExpr.(*ast.ExprStruct); ok {
+				for _, field := range obj.Fields {
+					c.UsedFields[field.Name] = true
+				}
+			}
+		} else if field, ok := content.(*ast.StmtResField); ok && completionPointOf(field) != except {
+			c.UsedFields[field.Field] = true
 		}
 	}
 }

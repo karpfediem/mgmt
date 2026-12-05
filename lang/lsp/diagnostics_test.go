@@ -87,7 +87,7 @@ func TestSyntaxDiagnosticsPositions(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, semantic := range []bool{false, true} {
-				got, _ := analyzeInput("", tt.text, semantic)
+				got, _, _ := analyzeInput("", tt.text, semantic)
 				if len(got) != 1 || got[0].Range != tt.want || !strings.Contains(got[0].Message, tt.msg) {
 					t.Fatalf("semantic=%t: got %+v, want %q at %+v", semantic, got, tt.msg, tt.want)
 				}

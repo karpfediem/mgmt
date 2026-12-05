@@ -69,6 +69,36 @@ func semanticRole(y yyLexer, token yySymType, role, modifier string) {
 	}
 }
 
+// ResourceMetaSpan identifies the namespace and key of a parsed Meta:key
+// resource field. Offsets are measured in bytes, with exclusive ends.
+type ResourceMetaSpan struct {
+	NamespaceStart, NamespaceEnd int
+	KeyStart, KeyEnd             int
+	Property                     string
+}
+
+type resourceMetaCollector struct {
+	source string
+	cursor sourceCursor
+	spans  []ResourceMetaSpan
+}
+
+func editorResourceMeta(y yyLexer, namespace, key yySymType) {
+	c := cast(y).metaFields
+	if c == nil {
+		return
+	}
+	// Resource body productions reduce in source order. The terminals
+	// here are identifiers, so their spelling also gives their byte width.
+	start := c.cursor.advance(c.source, namespace.row, namespace.col)
+	keyStart := c.cursor.advance(c.source, key.row, key.col)
+	c.spans = append(c.spans, ResourceMetaSpan{
+		NamespaceStart: start, NamespaceEnd: start + len(namespace.str),
+		KeyStart: keyStart, KeyEnd: keyStart + len(key.str),
+		Property: key.str,
+	})
+}
+
 // semanticName marks the last identifier of a potentially qualified name.
 // The production carries the end of that identifier, which is always ASCII.
 // Earlier components are marked as namespaces by the qualifier productions.
