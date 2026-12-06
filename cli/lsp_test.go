@@ -67,13 +67,13 @@ func TestLSPCLI(t *testing.T) {
 
 	t.Setenv(debugEnv, "")
 
-	run := func(t *testing.T, status int, stdin, envRoots string, args ...string) (string, string) {
+	run := func(t *testing.T, status int, stdin, modulePath string, args ...string) (string, string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		argv := append([]string{"-test.run=^TestLSPCLI$", "--", child, "lsp"}, args...)
 		cmd := exec.CommandContext(ctx, os.Args[0], argv...)
-		cmd.Env = append(os.Environ(), "MCL_MODULE_ROOTS="+envRoots)
+		cmd.Env = append(os.Environ(), "MGMT_MODULE_PATH="+modulePath)
 		cmd.Stdin = strings.NewReader(stdin)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
@@ -243,7 +243,7 @@ func TestLSPCLI(t *testing.T) {
 			{"absent URI", []string{"complete"}, 2, "--uri is required"},
 			{"invalid column", []string{"complete", "--uri", uri, "--character", "not-a-number"}, 2, "--character"},
 			{"unknown flag", []string{"complete", "--uri", uri, "--unknown"}, 2, "unknown argument"},
-			{"absent module root value", []string{"validate", entry, "--module-root"}, 2, "missing value for --module-root"},
+			{"removed module root flag", []string{"validate", entry, "--module-root=modules"}, 2, "unknown argument"},
 			{"invalid format", []string{"validate", "--format=xml", entry}, 2, `unsupported format "xml"`},
 			{"extra file", []string{"validate", entry, entry}, 2, "too many positional arguments"},
 			{"missing file", []string{"validate", filepath.Join(root, "missing.mcl")}, 1, "read file"},
@@ -257,34 +257,58 @@ func TestLSPCLI(t *testing.T) {
 		}
 	})
 
-	t.Run("configured module roots", func(t *testing.T) {
+	t.Run("module path", func(t *testing.T) {
 		project := filepath.Join(root, "project")
-		firstRoot := filepath.Join(root, "cache1")
-		secondRoot := filepath.Join(project, "cache2")
-		for _, module := range []struct{ root, name, export string }{
-			{firstRoot, "first", "$value = \"first\"\n"},
-			{secondRoot, "second", "$value = \"second\"\n"},
+		program := filepath.Join(project, "src", "main.mcl")
+		runtimeRoot := filepath.Join(root, "mgmt"+string(os.PathListSeparator)+"cache")
+		legacyEnvPath := filepath.Join(root, "legacy-cache")
+		const module = "example.invalid/component"
+		for _, fixture := range []struct{ root, value string }{
+			{filepath.Join(project, "modules"), "$enabled = true\n"},
+			{filepath.Join(project, "src", "modules"), "$enabled = \"wrong type\"\n"},
+			{runtimeRoot, "$enabled = true\n$override = true\n"},
+			{legacyEnvPath, "$enabled = \"obsolete environment\"\n"},
 		} {
-			modulePath := filepath.Join(module.root, "example.invalid", module.name)
-			writeLSPCLIFile(t, filepath.Join(modulePath, "metadata.yaml"), "main: export.mcl\n")
-			writeLSPCLIFile(t, filepath.Join(modulePath, "export.mcl"), module.export)
+			path := filepath.Join(fixture.root, module)
+			writeLSPCLIFile(t, filepath.Join(path, "metadata.yaml"), "main: export.mcl\n")
+			writeLSPCLIFile(t, filepath.Join(path, "export.mcl"), fixture.value)
 		}
-		const imports = "import \"git://example.invalid/first\" as first\nimport \"git://example.invalid/second\" as second\n"
-		program := filepath.Join(project, "main.mcl")
-		writeLSPCLIFile(t, program, imports+"$result = [$first.value, $second.value]\n")
-		stdout, stderr := run(t, 0, "", filepath.Join(root, "unused"), "validate", "--root-path", project, "--module-root", firstRoot, "--module-root=cache2", "--format=json", program)
-		if stdout != "[]\n" || stderr != "" {
-			t.Fatalf("did not load both explicit module roots: stdout %q, stderr %q", stdout, stderr)
+		const imports = "import \"git://" + module + "\" as component\n"
+		writeLSPCLIFile(t, program, imports+"if $component.enabled {}\n")
+		t.Setenv("MCL_MODULE_ROOTS", legacyEnvPath)
+
+		for _, tc := range []struct {
+			name, modulePath, rootPath, diagnostic string
+		}{
+			{name: "explicit workspace default", rootPath: project},
+			{name: "file parent default", diagnostic: "type error"},
+			{name: "one absolute path with list separator", modulePath: runtimeRoot, rootPath: project},
+			{name: "relative override ignored", modulePath: filepath.Base(runtimeRoot), rootPath: project},
+			{name: "missing override does not fall back", modulePath: filepath.Join(root, "missing"), rootPath: project, diagnostic: "remote import of"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				args := []string{"validate", "--format=json"}
+				if tc.rootPath != "" {
+					args = append(args, "--root-path", tc.rootPath)
+				}
+				status := 0
+				if tc.diagnostic != "" {
+					status = 1
+				}
+				stdout, stderr := run(t, status, "", tc.modulePath, append(args, program)...)
+				if stderr != "" || status == 0 && stdout != "[]\n" || status == 1 && !strings.Contains(stdout, tc.diagnostic) {
+					t.Fatalf("unexpected diagnostics: stdout %q, stderr %q", stdout, stderr)
+				}
+			})
 		}
 
 		programURI := (&url.URL{Scheme: "file", Path: program}).String()
-		const line = "$result = $second.va"
-		envRoots := strings.Join([]string{firstRoot, secondRoot}, string(os.PathListSeparator))
-		stdout, stderr = run(t, 0, imports+line, envRoots, "complete", "--uri", programURI, "--line", "2", "--character", strconv.Itoa(len(line)))
+		const line = "$result = $component.over"
+		stdout, stderr := run(t, 0, imports+line, runtimeRoot, "complete", "--uri", programURI, "--line", "1", "--character", strconv.Itoa(len(line)))
 		if stderr != "" {
 			t.Fatalf("completion emitted stderr: %s", stderr)
 		}
-		checkLSPCLISuggestion(t, stdout, "value", "variable", "value")
+		checkLSPCLISuggestion(t, stdout, "override", "variable", "override")
 	})
 }
 

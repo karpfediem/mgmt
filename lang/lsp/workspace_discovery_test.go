@@ -70,7 +70,7 @@ func TestWorkspaceDiscoveryTransitivePrograms(t *testing.T) {
 	putDiscoveryInput(t, root, "broken.mcl", "import \"package/public/exports.mcl\" as exported\n$value =\n")
 
 	var index workspaceIndex
-	got := index.candidates(t.Context(), []string{root}, nil, nil, target)
+	got := index.candidates(t.Context(), []string{root}, "", nil, nil, target)
 	if got == nil {
 		t.Fatal("workspace not discovered")
 	}
@@ -93,7 +93,7 @@ func TestWorkspaceDiscoveryClosedEditsAndNewOverlays(t *testing.T) {
 	}
 
 	var index workspaceIndex
-	got := index.candidates(t.Context(), []string{root}, overlay, nil, target)
+	got := index.candidates(t.Context(), []string{root}, "", overlay, nil, target)
 	assertDiscoveryEntries(t, got.entries, target, metadata, first, second)
 	assertDiscoveryEntries(t, got.entriesFor(other), other)
 	if got.sources[first] != overlay[first] || got.sources[target] != overlay[target] || got.sources[metadata] != overlay[metadata] {
@@ -103,11 +103,11 @@ func TestWorkspaceDiscoveryClosedEditsAndNewOverlays(t *testing.T) {
 	// Closing the importer exposes disk, and later closed edits must change
 	// the graph without an LSP notification. Earlier snapshots stay intact.
 	delete(overlay, first)
-	closed := index.candidates(t.Context(), []string{root}, overlay, nil, target)
+	closed := index.candidates(t.Context(), []string{root}, "", overlay, nil, target)
 	assertDiscoveryEntries(t, closed.entries, target, metadata, second)
 	assertDiscoveryEntries(t, closed.entriesFor(other), other, first)
 	putDiscoveryInput(t, root, "saved.mcl", "import \"new/\" as a\n$value = $a.named\n")
-	fresh := index.candidates(t.Context(), []string{root}, overlay, nil, target)
+	fresh := index.candidates(t.Context(), []string{root}, "", overlay, nil, target)
 	assertDiscoveryEntries(t, fresh.entries, target, metadata, first, second)
 	assertDiscoveryEntries(t, closed.entries, target, metadata, second)
 }
@@ -124,10 +124,10 @@ func TestWorkspaceDiscoveryMetadataAncestry(t *testing.T) {
 	global := putDiscoveryInput(t, root, "modules/example.com/tool/entry.mcl", "$id = 2\n")
 
 	var index workspaceIndex
-	got := index.candidates(t.Context(), []string{root}, nil, nil, target)
+	got := index.candidates(t.Context(), []string{root}, "", nil, nil, target)
 	assertDiscoveryEntries(t, got.entries, target, localModule, metadata)
 	assertDiscoveryEntries(t, got.entriesFor(global), app, child, childCode)
-	got = index.candidates(t.Context(), []string{root}, nil, nil, global)
+	got = index.candidates(t.Context(), []string{root}, "", nil, nil, global)
 	assertDiscoveryEntries(t, got.entries, app, child, childCode, global, globalMetadata)
 }
 
@@ -141,12 +141,12 @@ func TestWorkspaceDiscoveryLimits(t *testing.T) {
 	}
 
 	var index workspaceIndex
-	got := index.candidates(t.Context(), []string{root}, nil, nil, target)
+	got := index.candidates(t.Context(), []string{root}, "", nil, nil, target)
 	if got.incomplete {
 		t.Fatal("an oversized unrelated file truncated an otherwise valid query")
 	}
 	assertDiscoveryEntries(t, got.entries, target, caller)
-	if !index.candidates(t.Context(), []string{root}, nil, nil, large).incomplete {
+	if !index.candidates(t.Context(), []string{root}, "", nil, nil, large).incomplete {
 		t.Fatal("an oversized query source must not look like a complete answer")
 	}
 
@@ -217,7 +217,7 @@ func TestWorkspaceDiscoveryConfinesInputs(t *testing.T) {
 	}
 
 	var index workspaceIndex
-	got := index.candidates(t.Context(), []string{root}, nil, nil, target)
+	got := index.candidates(t.Context(), []string{root}, "", nil, nil, target)
 	assertDiscoveryEntries(t, got.entries, target, pub)
 	if !got.blocked[filepath.Join(root, "local/metadata.yaml")] {
 		t.Fatal("unsafe metadata must block the directory's default main")
@@ -227,11 +227,11 @@ func TestWorkspaceDiscoveryConfinesInputs(t *testing.T) {
 			t.Errorf("unexpected aliased source %q", name)
 		}
 	}
-	if index.candidates(t.Context(), []string{string(filepath.Separator)}, nil, nil, target) != nil {
+	if index.candidates(t.Context(), []string{string(filepath.Separator)}, "", nil, nil, target) != nil {
 		t.Fatal("volume-root discovery should be disabled")
 	}
 
-	conflict := index.candidates(t.Context(), []string{root}, nil, map[string]bool{target: true}, target)
+	conflict := index.candidates(t.Context(), []string{root}, "", nil, map[string]bool{target: true}, target)
 	assertDiscoveryEntries(t, conflict.entries)
 	if !conflict.blocked[target] {
 		t.Fatal("ambiguous open source must not fall through to its saved copy")

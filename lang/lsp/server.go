@@ -116,9 +116,8 @@ type initializeParams struct {
 	WorkspaceFolders []struct {
 		URI string `json:"uri"`
 	} `json:"workspaceFolders"`
-	RootURI               string          `json:"rootUri"`
-	InitializationOptions json.RawMessage `json:"initializationOptions"`
-	Capabilities          struct {
+	RootURI      string `json:"rootUri"`
+	Capabilities struct {
 		Workspace struct {
 			WorkspaceEdit struct {
 				DocumentChanges bool `json:"documentChanges"`
@@ -186,12 +185,12 @@ type server struct {
 	documents                                  map[string]openDocument
 	references                                 *referenceSnapshot
 	roots                                      []string
-	moduleRoots                                []string
+	modulePath                                 string
 	workspace                                  workspaceIndex
 	diagnosticInputs                           workspaceIndex
 	diagnosticRelated                          bool
-	watchWorkspaceFiles                        bool
-	moduleRootWatches                          moduleRootWatches
+	watchWorkspaceFiles, watchRelativeFiles    bool
+	watchersInitialized                        bool
 	semanticTokens                             *semanticTokensOptions
 	semanticTokenSequence                      uint64
 	hierarchicalDocumentSymbols                bool
@@ -208,7 +207,7 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer, log
 	if version == "" {
 		version = buildVersion()
 	}
-	s := server{out: out, logf: logf, version: version, documents: make(map[string]openDocument)}
+	s := server{out: out, logf: logf, version: version, modulePath: configuredModulePath(), documents: make(map[string]openDocument)}
 	if logf != nil {
 		logf("lsp: session started")
 		defer logf("lsp: session stopped")
@@ -317,7 +316,7 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 		s.renameDocumentChanges = p.Capabilities.Workspace.WorkspaceEdit.DocumentChanges
 		s.diagnosticRelated = p.Capabilities.TextDocument.PublishDiagnostics.RelatedInformation
 		s.watchWorkspaceFiles = p.Capabilities.Workspace.DidChangeWatchedFiles.DynamicRegistration
-		s.moduleRootWatches.enabled = s.watchWorkspaceFiles && p.Capabilities.Workspace.DidChangeWatchedFiles.RelativePatternSupport
+		s.watchRelativeFiles = p.Capabilities.Workspace.DidChangeWatchedFiles.RelativePatternSupport
 		result := struct {
 			Capabilities capabilities `json:"capabilities"`
 			ServerInfo   serverInfo   `json:"serverInfo"`
@@ -340,7 +339,6 @@ func (s *server) request(ctx context.Context, method string, id, params json.Raw
 			ServerInfo: serverInfo{Name: "mgmt", Version: s.version},
 		}
 		s.roots = p.workspaceRoots()
-		s.moduleRoots = configuredModuleRoots(s.roots, parseWorkspaceModuleRoots(p.InitializationOptions))
 		s.state = initialized
 		return writeFrame(s.out, response{JSONRPC: jsonRPCVersion, ID: id, Result: result})
 
@@ -446,10 +444,6 @@ func (s *server) notify(ctx context.Context, method string, params json.RawMessa
 		s.logMethod("notification", method)
 		return s.initializeWatchers()
 
-	case "workspace/didChangeConfiguration":
-		s.logMethod("notification", method)
-		return s.changeWorkspaceConfiguration(ctx, params)
-
 	case "textDocument/didOpen":
 		s.logMethod("notification", method)
 		var p struct {
@@ -525,7 +519,7 @@ func (s *server) notify(ctx context.Context, method string, params json.RawMessa
 		}
 		return nil
 
-	case "workspace/didChangeWatchedFiles":
+	case watchedFilesMethod:
 		s.logMethod("notification", method)
 		var p struct {
 			Changes []struct {

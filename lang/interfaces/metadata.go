@@ -291,24 +291,24 @@ func FindModulesPath(metadata *Metadata, base, modules string) (string, error) {
 // locations are valid, so that you can search through them to see if there is
 // downloaded code available.
 func FindModulesPathList(metadata *Metadata, base, modules string) ([]string, error) {
-	return findModulesPathList(metadata, base, []string{modules}, false)
+	return findModulesPathList(metadata, base, modules, false)
 }
 
 // FindModuleSearchPathList returns the linear module search list for callers
-// with ordered fallback directories. A bare source origin terminates the
+// with an optional fallback directory. A bare source origin terminates the
 // metadata chain without discarding module paths already found in it.
-func FindModuleSearchPathList(metadata *Metadata, base string, fallback []string) ([]string, error) {
+func FindModuleSearchPathList(metadata *Metadata, base, fallback string) ([]string, error) {
 	return findModulesPathList(metadata, base, fallback, true)
 }
 
-func findModulesPathList(metadata *Metadata, base string, fallback []string, keepPaths bool) ([]string, error) {
+func findModulesPathList(metadata *Metadata, base, fallback string, keepPaths bool) ([]string, error) {
 	var found []string
 	m := metadata // start
 	b := base     // absolute base path current metadata file is in
 	for m != nil {
 		if m.metadataPath == "" { // a top-level module might be empty!
 			if !keepPaths {
-				return fallback, nil // preserve the runtime's established order
+				return []string{fallback}, nil // preserve the runtime's established order
 			}
 			break
 		}
@@ -337,8 +337,11 @@ func findModulesPathList(metadata *Metadata, base string, fallback []string, kee
 			b = m.metadataPath // get new parent path
 		}
 	}
-	if len(found) == 0 && len(fallback) == 0 {
+	if fallback != "" || !keepPaths {
+		found = append(found, fallback)
+	}
+	if len(found) == 0 {
 		return nil, fmt.Errorf("can't find any module paths")
 	}
-	return append(found, fallback...), nil
+	return found, nil
 }

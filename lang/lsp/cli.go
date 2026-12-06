@@ -46,12 +46,12 @@ import (
 // CompleteCLI reads the unsaved buffer from in and writes four tab-separated
 // base64 fields per completion: label, kind, detail and replacement text. The
 // cursor uses zero-based UTF-16 LSP coordinates.
-func CompleteCLI(ctx context.Context, uri, rootPath string, moduleRoots []string, line, character int, in io.Reader, out io.Writer) error {
+func CompleteCLI(ctx context.Context, uri, rootPath string, line, character int, in io.Reader, out io.Writer) error {
 	path := documentPath(uri)
 	if rootPath == "" && path != "" {
 		rootPath = filepath.Dir(path)
 	}
-	s, err := newCLIServer(rootPath, moduleRoots)
+	s, err := newCLIServer(rootPath)
 	if err != nil {
 		return err
 	}
@@ -84,7 +84,7 @@ func CompleteCLI(ctx context.Context, uri, rootPath string, moduleRoots []string
 
 // ValidateCLI reports the editor diagnostics for path without running the
 // program. Its boolean result indicates whether any diagnostics were emitted.
-func ValidateCLI(ctx context.Context, path, rootPath string, moduleRoots []string, jsonOutput bool, out io.Writer) (bool, error) {
+func ValidateCLI(ctx context.Context, path, rootPath string, jsonOutput bool, out io.Writer) (bool, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return false, fmt.Errorf("resolve path: %w", err)
@@ -92,7 +92,7 @@ func ValidateCLI(ctx context.Context, path, rootPath string, moduleRoots []strin
 	if rootPath == "" {
 		rootPath = filepath.Dir(path)
 	}
-	s, err := newCLIServer(rootPath, moduleRoots)
+	s, err := newCLIServer(rootPath)
 	if err != nil {
 		return false, err
 	}
@@ -111,8 +111,8 @@ func ValidateCLI(ctx context.Context, path, rootPath string, moduleRoots []strin
 	return len(diagnostics) > 0, nil
 }
 
-func newCLIServer(rootPath string, moduleRoots []string) (*server, error) {
-	s := &server{documents: make(map[string]openDocument, 1)}
+func newCLIServer(rootPath string) (*server, error) {
+	s := &server{modulePath: configuredModulePath(), documents: make(map[string]openDocument, 1)}
 	if rootPath != "" {
 		root, err := filepath.Abs(rootPath)
 		if err != nil {
@@ -120,7 +120,6 @@ func newCLIServer(rootPath string, moduleRoots []string) (*server, error) {
 		}
 		s.roots = []string{root}
 	}
-	s.moduleRoots = configuredModuleRoots(s.roots, moduleRoots)
 	return s, nil
 }
 

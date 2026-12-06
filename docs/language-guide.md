@@ -77,11 +77,11 @@ other names still refer to the same declarations, the rename is refused.
 
 Open the project folder in your editor. The server uses the local folders
 reported by the editor in `workspaceFolders`, or its local `rootUri` when no
-local workspace folders are supplied. Standard layouts need no extra
-settings. For modules stored elsewhere, set `initializationOptions.moduleRoots`
-to a list of directories, or set `MCL_MODULE_ROOTS` before launching the
-server. Use the platform path separator for the environment variable.
-Editors can update the roots through `workspace/didChangeConfiguration`.
+local workspace folders are supplied. For `git://github.com/purpleidea/mgmt/modules/misc/`,
+stage `github.com/purpleidea/mgmt/modules/misc/metadata.yaml` under the project's
+`modules/` directory. To use a different directory for staged dependencies, set
+`MGMT_MODULE_PATH` before starting the server. It takes one absolute path
+and replaces the workspace default; it is not a list of search paths.
 
 Go to Definition, Hover, and Find All References work across local imports,
 including uses in programs that are not open. The server uses the compiler to
@@ -91,8 +91,8 @@ prevent a valid result, and a use that resolves to different declarations in
 different programs does not jump to an arbitrary one.
 
 Open buffers override saved files; closing a buffer discards the override.
-The server checks for saved changes between requests. Extra module directories
-are explicit inputs, not permission to search the rest of the filesystem.
+The server checks for saved changes between requests. A configured module
+directory is an explicit input, not permission to search the rest of the filesystem.
 If the workspace exceeds the analysis limits, the server reports an error
 rather than presenting an incomplete reference list.
 
@@ -105,7 +105,7 @@ prints editor diagnostics and exits nonzero when it reports any. Omit
 `mgmt lsp complete --uri file:///path/to/file.mcl --line 0 --character 0`;
 the cursor is zero-based and counts UTF-16 code units. Each output row holds
 four base64-encoded, tab-separated fields: label, kind, detail, and insertion
-text. Both commands accept repeated `--module-root` options.
+text. Both commands honor `MGMT_MODULE_PATH`.
 
 ## Theory
 

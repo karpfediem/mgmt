@@ -224,7 +224,7 @@ func (w *workspaceInputs) disk(root string) (*os.Root, error) {
 	if disk, ok := w.disks[root]; ok {
 		return disk.root, disk.err
 	}
-	if !slices.Contains(w.imports.WorkspaceRoots, root) && !slices.Contains(w.imports.ModuleRoots, root) {
+	if root == "" || root != w.imports.ModulePath && !slices.Contains(w.imports.WorkspaceRoots, root) {
 		return nil, fs.ErrNotExist // overlay-only boundary
 	}
 	fd, err := openGuardedRoot(root)
@@ -433,7 +433,7 @@ func (w *workspaceInputs) walkFrom(root string, remaining *int) []string {
 			}
 			if entry.IsDir() {
 				if strings.HasPrefix(entry.Name(), ".") || entry.Name() == "node_modules" || entry.Name() == "vendor" ||
-					name == modules || slices.Contains(w.imports.ModuleRoots, name) || slices.Contains(w.imports.WorkspaceRoots, name) {
+					name == modules || name == w.imports.ModulePath || slices.Contains(w.imports.WorkspaceRoots, name) {
 					return
 				}
 				info, err := w.stat(name)

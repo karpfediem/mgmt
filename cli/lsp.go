@@ -49,8 +49,7 @@ type LSPArgs struct {
 }
 
 type lspWorkspaceArgs struct {
-	RootPath    string         `arg:"--root-path" help:"workspace root path" placeholder:"PATH"`
-	ModuleRoots lspModuleRoots `arg:"--module-root" help:"additional module root (repeatable)" placeholder:"PATH"`
+	RootPath string `arg:"--root-path" help:"workspace root path" placeholder:"PATH"`
 }
 
 type lspCompleteArgs struct {
@@ -64,15 +63,6 @@ type lspValidateArgs struct {
 	lspWorkspaceArgs
 	Format string `arg:"--format" default:"text" help:"output format: text or json"`
 	File   string `arg:"positional,required" help:"file to validate"`
-}
-
-// Each occurrence must take exactly one value. A go-arg slice tagged
-// "separate" also accepts a missing value, so parse this as a scalar.
-type lspModuleRoots []string
-
-func (obj *lspModuleRoots) UnmarshalText(text []byte) error {
-	*obj = append(*obj, string(text))
-	return nil
 }
 
 type lspUsageError string
@@ -100,7 +90,7 @@ func normalizeLSPArgs(args []string) []string {
 			return append(result, args[i+2:]...)
 		}
 		switch value {
-		case "--root-path=", "--module-root=", "--format=", "--uri=", "--line=", "--character=":
+		case "--root-path=", "--format=", "--uri=", "--line=", "--character=":
 			if result == nil {
 				result = append(result, args[:i+2]...)
 			}
@@ -133,12 +123,12 @@ func (obj *LSPArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error) {
 			return true, lspUsageError("--line and --character must be non-negative")
 		}
 		completer, ok := g.(interface {
-			CompleteLSP(context.Context, string, string, []string, int, int, io.Reader, io.Writer) error
+			CompleteLSP(context.Context, string, string, int, int, io.Reader, io.Writer) error
 		})
 		if !ok {
 			return true, fmt.Errorf("the lang frontend does not provide LSP completion")
 		}
-		return true, completer.CompleteLSP(ctx, cmd.URI, cmd.RootPath, cmd.ModuleRoots, cmd.Line, cmd.Character, os.Stdin, os.Stdout)
+		return true, completer.CompleteLSP(ctx, cmd.URI, cmd.RootPath, cmd.Line, cmd.Character, os.Stdin, os.Stdout)
 	}
 	if cmd := obj.Validate; cmd != nil {
 		if cmd.File == "" {
@@ -148,12 +138,12 @@ func (obj *LSPArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error) {
 			return true, lspUsageError(fmt.Sprintf("unsupported format %q", cmd.Format))
 		}
 		validator, ok := g.(interface {
-			ValidateLSP(context.Context, string, string, []string, bool, io.Writer) (bool, error)
+			ValidateLSP(context.Context, string, string, bool, io.Writer) (bool, error)
 		})
 		if !ok {
 			return true, fmt.Errorf("the lang frontend does not provide LSP validation")
 		}
-		hasDiagnostics, err := validator.ValidateLSP(ctx, cmd.File, cmd.RootPath, cmd.ModuleRoots, cmd.Format == "json", os.Stdout)
+		hasDiagnostics, err := validator.ValidateLSP(ctx, cmd.File, cmd.RootPath, cmd.Format == "json", os.Stdout)
 		if err == nil && hasDiagnostics {
 			err = errLSPDiagnostics
 		}

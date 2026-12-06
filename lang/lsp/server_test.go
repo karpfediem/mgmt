@@ -567,11 +567,10 @@ func TestServeWatchSavedDependencies(t *testing.T) {
 }
 
 func TestServeExternalModuleWatches(t *testing.T) {
-	t.Setenv(moduleRootsEnv, "")
 	base := t.TempDir()
 	workspace, other := filepath.Join(base, "workspace"), filepath.Join(base, "other")
 	modules := filepath.Join(base, "workspace #modules") // Shares a path prefix, but not a subtree.
-	extra, replacement := filepath.Join(base, "extra"), filepath.Join(base, "replacement")
+	t.Setenv(mgmtModulePathEnv, modules)
 	const mainSource = "import \"git://example.com/tool\" as tool\n$value = $tool.id\n"
 	const saved = "$id = 1\n"
 	main := workspaceTestURI(putDiscoveryInput(t, workspace, "main.mcl", mainSource))
@@ -579,8 +578,8 @@ func TestServeExternalModuleWatches(t *testing.T) {
 	putDiscoveryInput(t, modules, "example.com/tool/entry.mcl", saved)
 
 	send, receive := serveWorkspaceTrace(t)
-	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"workspaceFolders":[{"uri":%q,"name":"workspace"},{"uri":%q,"name":"other"}],"capabilities":{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":true}}},"initializationOptions":{"moduleRoots":[%q,%q,%q,%q,%q,%q]}}}`,
-		workspaceTestURI(workspace), workspaceTestURI(other), modules, modules+string(filepath.Separator), ".", filepath.Join(other, "nested"), filepath.Join(modules, "nested"), filepath.VolumeName(base)+string(filepath.Separator)))
+	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"workspaceFolders":[{"uri":%q,"name":"workspace"},{"uri":%q,"name":"other"}],"capabilities":{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":true}}}}}`,
+		workspaceTestURI(workspace), workspaceTestURI(other)))
 	if reply := receive(t); string(reply.ID) != `"init"` || reply.Error != nil {
 		t.Fatalf("initialize: %+v", reply)
 	}
@@ -588,13 +587,13 @@ func TestServeExternalModuleWatches(t *testing.T) {
 	if reply := receive(t); reply.Method != "client/registerCapability" || len(reply.ID) == 0 {
 		t.Fatalf("workspace watcher registration: %+v", reply)
 	}
-	registeredBase, moduleID := checkExternalWatchRegistration(t, receive(t), modules)
+	checkExternalWatchRegistration(t, receive(t), modules)
 	send(t, openReferenceDocument(main, 1, mainSource))
 	if got := checkDiagnostics(t, receive(t), main, "1"); len(got) != 0 {
 		t.Fatalf("initial diagnostics: %+v", got)
 	}
 
-	dep := filepath.Join(localFilePath(registeredBase), "example.com", "tool", "entry.mcl")
+	dep := filepath.Join(modules, "example.com", "tool", "entry.mcl")
 	change := fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":%q,"type":2}]}}`, workspaceTestURI(dep))
 	writeWorkspaceSource(t, dep, "$id = $missing\n")
 	send(t, change)
@@ -607,26 +606,9 @@ func TestServeExternalModuleWatches(t *testing.T) {
 	if got := checkDiagnostics(t, receive(t), main, "1"); len(got) != 0 {
 		t.Fatalf("external saved dependency repair did not clear the importer: %+v", got)
 	}
-	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":%q}}}`, main))
-	checkDiagnostics(t, receive(t), main, "")
-
-	// A configuration edit adds only the new root, even before it exists on disk.
-	send(t, externalWatchConfiguration(t, modules, extra))
-	_, extraID := checkExternalWatchRegistration(t, receive(t), extra)
-	send(t, externalWatchConfiguration(t, extra, modules, extra+string(filepath.Separator)))
-	send(t, workspaceInitialized) // Reordering/duplicates and repeated initialized notifications do not churn watches.
-	send(t, `{"jsonrpc":"2.0","id":"barrier","method":"unknown"}`)
-	checkRPCError(t, receive(t), `"barrier"`, -32601)
-
-	send(t, externalWatchConfiguration(t, extra, replacement))
-	checkExternalWatchUnregistration(t, receive(t), moduleID)
-	_, replacementID := checkExternalWatchRegistration(t, receive(t), replacement)
-	send(t, externalWatchConfiguration(t))
-	checkExternalWatchUnregistration(t, receive(t), extraID, replacementID)
 }
 
 func TestServeExternalModuleWatchesNegotiation(t *testing.T) {
-	t.Setenv(moduleRootsEnv, "")
 	workspace, external := t.TempDir(), t.TempDir()
 	volume := filepath.VolumeName(workspace) + string(filepath.Separator)
 	nested := filepath.Join(workspace, "modules")
@@ -636,12 +618,15 @@ func TestServeExternalModuleWatchesNegotiation(t *testing.T) {
 	}{
 		{name: "legacy", workspace: workspace, configured: external, dynamic: true, workspaceWatch: true},
 		{name: "relative without dynamic", workspace: workspace, configured: external, relative: true},
-		{name: "no configured roots", workspace: workspace, dynamic: true, relative: true, workspaceWatch: true},
+		{name: "workspace default", workspace: workspace, dynamic: true, relative: true, workspaceWatch: true},
+		{name: "nested override", workspace: workspace, configured: nested, dynamic: true, relative: true, workspaceWatch: true},
 		{name: "no workspace", configured: external, relativeWatch: external, dynamic: true, relative: true},
+		{name: "volume override", workspace: workspace, configured: volume, dynamic: true, relative: true, workspaceWatch: true},
 		{name: "volume workspace", workspace: volume, configured: external, relativeWatch: external, dynamic: true, relative: true},
 		{name: "mixed volume workspace", workspace: workspace, configured: nested, relativeWatch: nested, dynamic: true, relative: true, mixed: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(mgmtModulePathEnv, tt.configured)
 			rootURI := ""
 			if tt.workspace != "" {
 				rootURI = workspaceTestURI(tt.workspace)
@@ -653,7 +638,6 @@ func TestServeExternalModuleWatchesNegotiation(t *testing.T) {
 			var in, out bytes.Buffer
 			for _, body := range []string{
 				fmt.Sprintf(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{%s,"capabilities":{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":%t,"relativePatternSupport":%t}}}}}`, roots, tt.dynamic, tt.relative),
-				externalWatchConfiguration(t, tt.configured),
 				`{"jsonrpc":"2.0","id":"before","method":"unknown"}`,
 				workspaceInitialized,
 				workspaceInitialized,
@@ -684,16 +668,7 @@ func TestServeExternalModuleWatchesNegotiation(t *testing.T) {
 	}
 }
 
-func externalWatchConfiguration(t *testing.T, roots ...string) string {
-	t.Helper()
-	raw, err := json.Marshal(roots)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"mcl":{"moduleRoots":%s}}}}`, raw)
-}
-
-func checkExternalWatchRegistration(t *testing.T, reply testReply, root string) (baseURI, id string) {
+func checkExternalWatchRegistration(t *testing.T, reply testReply, root string) {
 	t.Helper()
 	var params struct {
 		Registrations []struct {
@@ -720,36 +695,11 @@ func checkExternalWatchRegistration(t *testing.T, reply testReply, root string) 
 		if glob.BaseURI != wantURI {
 			t.Fatalf("expected relative pattern based at %s, got %+v", wantURI, glob)
 		}
-		baseURI = glob.BaseURI
 		patterns = append(patterns, glob.Pattern)
 	}
 	slices.Sort(patterns)
 	if !slices.Equal(patterns, []string{"**/*.mcl", "**/metadata.yaml"}) {
 		t.Fatalf("expected relative compiler input globs, got %v", patterns)
-	}
-	return baseURI, reg.ID
-}
-
-func checkExternalWatchUnregistration(t *testing.T, reply testReply, ids ...string) {
-	t.Helper()
-	var params struct {
-		Unregistrations []struct{ ID, Method string } `json:"unregisterations"`
-	}
-	if reply.Method != "client/unregisterCapability" || len(reply.ID) == 0 ||
-		json.Unmarshal(reply.Params, &params) != nil || len(params.Unregistrations) != len(ids) {
-		t.Fatalf("expected watcher unregistration for %v, got %+v (%s)", ids, reply, reply.Params)
-	}
-	var got []string
-	for _, reg := range params.Unregistrations {
-		if reg.Method != "workspace/didChangeWatchedFiles" {
-			t.Fatalf("unexpected watcher unregistration: %s", reply.Params)
-		}
-		got = append(got, reg.ID)
-	}
-	slices.Sort(got)
-	slices.Sort(ids)
-	if !slices.Equal(got, ids) {
-		t.Fatalf("expected to unregister watches %v, got %v", ids, got)
 	}
 }
 

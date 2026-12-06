@@ -727,7 +727,7 @@ func benchmarkWorkspaceAnalysis(b *testing.B, f workspaceFixture, queryPath stri
 		var timings analysis.Timings
 		var err error
 		start := time.Now()
-		view := workspace.candidates(ctx, roots, cases[i%len(cases)].overlays, nil, queryPath)
+		view := workspace.candidates(ctx, roots, "", cases[i%len(cases)].overlays, nil, queryPath)
 		if view == nil {
 			b.Fatal("workspace discovery returned no inputs")
 		}

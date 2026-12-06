@@ -37,15 +37,15 @@ import (
 	"testing"
 )
 
-func TestServeModuleRootsLiveConfiguration(t *testing.T) {
-	t.Setenv(moduleRootsEnv, "")
+func TestServeModulePathOverridesDefaultAndIgnoresClientConfiguration(t *testing.T) {
 	root, external := t.TempDir(), t.TempDir()
+	t.Setenv(mgmtModulePathEnv, external)
 	main := workspaceTestURI(filepath.Join(root, "app.mcl"))
-	inside := putDiscoveryInput(t, root, "packages/sample/component/main.mcl", "$value = true\n$inside = true\n")
+	putDiscoveryInput(t, root, "modules/sample/component/main.mcl", "$value = true\n$project = true\n")
 	outside := putDiscoveryInput(t, external, "sample/component/main.mcl", "$value = true\n$disk = true\n")
-	insideURI, outsideURI := workspaceTestURI(inside), workspaceTestURI(outside)
+	outsideURI := workspaceTestURI(outside)
 	send, receive := serveWorkspaceTrace(t)
-	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"rootUri":%q,"initializationOptions":{"moduleRoots":["packages",%q]}}}`, workspaceTestURI(root), external))
+	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"rootUri":%q,"initializationOptions":{"moduleRoots":["modules"]}}}`, workspaceTestURI(root)))
 	if reply := receive(t); reply.Error != nil || string(reply.ID) != `"init"` {
 		t.Fatalf("initialize: %+v", reply)
 	}
@@ -53,40 +53,20 @@ func TestServeModuleRootsLiveConfiguration(t *testing.T) {
 	expectCompilerDiagnosticsClear(t, receive(t), main, "1")
 	send(t, openReferenceDocument(outsideURI, 2, "# overlay\n$value = \"wrong type\"\n$overlay = true\n"))
 	expectCompilerDiagnosticsClear(t, receive(t), outsideURI, "2")
-	send(t, referenceQuery("first", "definition", main, 1, 16))
-	checkReferenceLocation(t, receive(t), insideURI, referenceLocation(insideURI, 0, 1, 6).Range)
-	send(t, completionQuery("first-completion", main, position{1, 14}))
-	items := completionTestItems(t, receive(t))
-	needCompletionItem(t, items, "inside", completionVariable)
-	absentCompletions(t, items, "disk", "overlay")
-
-	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"mcl":{"moduleRoots":[%q]}}}}`, external))
 	expectCompilerDiagnostic(t, receive(t), main, "1", "type error", "bool", "str")
+
+	send(t, `{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"mcl":{"moduleRoots":["modules"]}}}}`)
 	send(t, referenceQuery("external", "definition", main, 1, 16))
 	checkReferenceLocation(t, receive(t), outsideURI, referenceLocation(outsideURI, 1, 1, 6).Range)
 	send(t, completionQuery("external-completion", main, position{1, 14}))
-	items = completionTestItems(t, receive(t))
+	items := completionTestItems(t, receive(t))
 	needCompletionItem(t, items, "overlay", completionVariable)
-	absentCompletions(t, items, "inside", "disk")
-	send(t, renameQuery("external-rename", main, 1, 16, "ready"))
-	checkRenameChanges(t, receive(t), map[string][]textEdit{
-		main:       {renameTestEdit(1, 14, 19, "ready")},
-		outsideURI: {renameTestEdit(1, 1, 6, "ready")},
-	})
-
-	send(t, `{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"moduleRoots":[]}}}`)
-	expectCompilerDiagnostic(t, receive(t), main, "1", "system import of", "sample/component")
-	send(t, referenceQuery("removed", "definition", main, 1, 16))
-	checkReferenceNull(t, receive(t))
-	send(t, completionQuery("removed-completion", main, position{1, 14}))
-	absentCompletions(t, completionTestItems(t, receive(t)), "inside", "overlay", "disk", "value")
-	send(t, renameQuery("removed-rename", main, 1, 16, "ready"))
-	checkRenameFailure(t, receive(t), codeRequestFailed)
+	absentCompletions(t, items, "project", "disk")
 }
 
-func TestServeModuleRootsEnvironmentAndMetadata(t *testing.T) {
-	missing, modules := t.TempDir(), t.TempDir()
-	t.Setenv(moduleRootsEnv, missing+string(os.PathListSeparator)+modules)
+func TestServeModulePathEnvironmentAndMetadata(t *testing.T) {
+	modules := filepath.Join(t.TempDir(), "cache"+string(os.PathListSeparator)+"single")
+	t.Setenv(mgmtModulePathEnv, modules)
 	module := "example.test/sample/component/"
 	putDiscoveryInput(t, modules, module+"metadata.yaml", "main: src/custom.mcl\npath: deps/\n")
 	declaration := putDiscoveryInput(t, modules, module+"src/custom.mcl", "import \"https://example.test/leaf\" as leaf\n$value = $leaf.enabled\n")
@@ -107,11 +87,71 @@ func TestServeModuleRootsEnvironmentAndMetadata(t *testing.T) {
 	checkReferenceHover(t, replies["hover"], "bool")
 }
 
-func TestServeModuleRootsConfinement(t *testing.T) {
-	t.Setenv(moduleRootsEnv, "")
+func TestServeStagedModuleDiagnostics(t *testing.T) {
+	t.Setenv(mgmtModulePathEnv, "")
+	root := t.TempDir()
+	const tree = "modules/github.com/purpleidea/mgmt/modules/"
+	const metadata = "main: export.mcl\n"
+	current := putDiscoveryInput(t, root, tree+"first/metadata.yaml", metadata)
+	putDiscoveryInput(t, root, tree+"first/export.mcl", "$enabled = true\n")
+	putDiscoveryInput(t, root, ".mgmt/"+tree+"first/metadata.yaml", metadata)
+	putDiscoveryInput(t, root, ".mgmt/"+tree+"first/export.mcl", "$enabled = \"legacy\"\n")
+
+	main := workspaceTestURI(filepath.Join(root, "app.mcl"))
+	send, receive := compilerDiagnosticSession(t, root)
+	send(t, openReferenceDocument(main, 1, "import \"git://github.com/purpleidea/mgmt/modules/first\" as first\nif $first.enabled {}\n"))
+	expectCompilerDiagnosticsClear(t, receive(t), main, "1")
+
+	if err := os.Remove(current); err != nil {
+		t.Fatal(err)
+	}
+	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":%q,"type":3}]}}`, workspaceTestURI(current)))
+	expectCompilerDiagnostic(t, receive(t), main, "1", "remote import of", "github.com/purpleidea/mgmt/modules/first")
+
+	putDiscoveryInput(t, root, tree+"first/metadata.yaml", metadata)
+	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":%q,"type":1}]}}`, workspaceTestURI(current)))
+	expectCompilerDiagnosticsClear(t, receive(t), main, "1")
+}
+
+func TestServeStagedModuleDefaultsArePerWorkspace(t *testing.T) {
+	t.Setenv(mgmtModulePathEnv, "")
+	a, b := t.TempDir(), t.TempDir()
+	const source = "import \"git://example.test/lib\" as lib\nif $lib.enabled {}\n"
+	first := workspaceTestURI(putDiscoveryInput(t, a, "app.mcl", source))
+	second := workspaceTestURI(putDiscoveryInput(t, b, "src/app.mcl", source))
+	const module = "modules/example.test/lib/"
+	putDiscoveryInput(t, a, module+"metadata.yaml", "main: main.mcl\n")
+	putDiscoveryInput(t, b, module+"metadata.yaml", "main: main.mcl\n")
+	aModule := workspaceTestURI(putDiscoveryInput(t, a, module+"main.mcl", "$enabled = true\n"))
+	bModule := workspaceTestURI(putDiscoveryInput(t, b, module+"main.mcl", "$enabled = true\n"))
+	replies := serveReferenceSessionWithParams(t,
+		fmt.Sprintf(`{"workspaceFolders":[{"uri":%q},{"uri":%q}]}`, workspaceTestURI(a), workspaceTestURI(b)),
+		referenceQuery("first", "definition", first, 1, 10),
+		referenceQuery("second", "definition", second, 1, 10),
+	)
+	checkReferenceLocation(t, replies["first"], aModule, referenceLocation(aModule, 0, 1, 8).Range)
+	checkReferenceLocation(t, replies["second"], bModule, referenceLocation(bModule, 0, 1, 8).Range)
+}
+
+func TestServeStagedModuleSymlinkConfinement(t *testing.T) {
+	t.Setenv(mgmtModulePathEnv, "")
+	root, external := t.TempDir(), t.TempDir()
+	const module = "example.invalid/component/"
+	putDiscoveryInput(t, external, module+"metadata.yaml", "main: export.mcl\n")
+	putDiscoveryInput(t, external, module+"export.mcl", "$enabled = true\n")
+	if err := os.Symlink(external, filepath.Join(root, "modules")); err != nil {
+		t.Fatal(err)
+	}
+	main := workspaceTestURI(filepath.Join(root, "app.mcl"))
+	send, receive := compilerDiagnosticSession(t, root)
+	send(t, openReferenceDocument(main, 1, "import \"https://example.invalid/component\" as component\nif $component.enabled {}\n"))
+	expectCompilerDiagnostic(t, receive(t), main, "1", "remote import of", "https://example.invalid/component")
+}
+
+func TestServeModulePathConfinement(t *testing.T) {
 	base := t.TempDir()
 	root, external := filepath.Join(base, "work"), filepath.Join(base, "external")
-	main := workspaceTestURI(putDiscoveryInput(t, root, "app.mcl", "import \"sample/component/\" as component\nif $component.value {}\n"))
+	main := workspaceTestURI(putDiscoveryInput(t, root, "app.mcl", "import \"sample/component\" as component\nif $component.value {}\n"))
 	secretSource := putDiscoveryInput(t, external, "sample/component/main.mcl", "$value = true\n")
 	alias := filepath.Join(base, "alias")
 	if err := os.Symlink(external, alias); err != nil {
@@ -121,7 +161,7 @@ func TestServeModuleRootsConfinement(t *testing.T) {
 	if err := os.Symlink(base, ancestor); err != nil {
 		t.Fatal(err)
 	}
-	rootImport := strings.TrimPrefix(filepath.ToSlash(filepath.Dir(secretSource)), "/") + "/"
+	rootImport := strings.TrimPrefix(filepath.ToSlash(filepath.Dir(secretSource)), "/")
 	rootQuery := workspaceTestURI(putDiscoveryInput(t, root, "volume.mcl", fmt.Sprintf("import %q as component\nif $component.value {}\n", rootImport)))
 	linkRoot := filepath.Join(base, "link-root")
 	if err := os.MkdirAll(filepath.Join(linkRoot, "sample"), 0755); err != nil {
@@ -130,63 +170,69 @@ func TestServeModuleRootsConfinement(t *testing.T) {
 	if err := os.Symlink(filepath.Dir(secretSource), filepath.Join(linkRoot, "sample/component")); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ name, moduleRoot, query string }{
+	for _, tc := range []struct{ name, modulePath, query string }{
 		{"relative traversal", "../external", main},
+		{"absolute traversal", filepath.Join(base, "work") + "/../external", main},
 		{"filesystem root", string(filepath.Separator), rootQuery},
 		{"symlink root", alias, main},
 		{"symlink ancestor", filepath.Join(ancestor, "external"), main},
 		{"symlink module", linkRoot, main},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(mgmtModulePathEnv, tc.modulePath)
 			replies := serveReferenceSessionWithParams(t,
-				fmt.Sprintf(`{"rootUri":%q,"initializationOptions":{"moduleRoots":[%q]}}`, workspaceTestURI(root), tc.moduleRoot),
+				fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root)),
 				referenceQuery("escaped", "definition", tc.query, 1, 16),
 			)
 			checkReferenceNull(t, replies["escaped"])
 		})
 	}
 
-	// Being authorized for module lookup is not permission for an ordinary
-	// local import or metadata Main to cross between the authorities.
-	outer := filepath.Join(base, "outer")
-	local := workspaceTestURI(putDiscoveryInput(t, root, "local.mcl", "import \"../external/sample/component/main.mcl\" as component\nif $component.value {}\n"))
-	putDiscoveryInput(t, outer, "sample/component/metadata.yaml", "main: ../../../external/sample/component/main.mcl\n")
-	replies := serveReferenceSessionWithParams(t,
-		fmt.Sprintf(`{"rootUri":%q,"initializationOptions":{"moduleRoots":[%q,%q]}}`, workspaceTestURI(root), outer, external),
+	// Module-cache access does not make native local imports or a module's
+	// metadata Main relative to, or able to escape into, another authority.
+	escape := workspaceTestURI(putDiscoveryInput(t, root, "escape.mcl", "import \"../external/sample/component/main.mcl\" as component\nif $component.value {}\n"))
+	local := workspaceTestURI(putDiscoveryInput(t, root, "local.mcl", "import \"sample/component/main.mcl\" as component\nif $component.value {}\n"))
+	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
+	t.Setenv(mgmtModulePathEnv, external)
+	replies := serveReferenceSessionWithParams(t, params,
+		referenceQuery("escape", "definition", escape, 1, 16),
 		referenceQuery("local", "definition", local, 1, 16),
-		referenceQuery("metadata", "definition", main, 1, 16),
 	)
+	checkReferenceNull(t, replies["escape"])
 	checkReferenceNull(t, replies["local"])
+
+	outer := filepath.Join(base, "outer")
+	putDiscoveryInput(t, root, "private.mcl", "$value = true\n")
+	putDiscoveryInput(t, outer, "sample/component/metadata.yaml", "main: ../../../work/private.mcl\n")
+	t.Setenv(mgmtModulePathEnv, outer)
+	replies = serveReferenceSessionWithParams(t, params, referenceQuery("metadata", "definition", main, 1, 16))
 	checkReferenceNull(t, replies["metadata"])
-	broad := serveReferenceSessionWithParams(t,
-		fmt.Sprintf(`{"rootUri":%q,"initializationOptions":{"moduleRoots":[%q]}}`, workspaceTestURI(root), base),
-		referenceQuery("broad", "definition", local, 1, 16),
-	)
-	checkReferenceNull(t, broad["broad"])
+
+	t.Setenv(mgmtModulePathEnv, base)
+	replies = serveReferenceSessionWithParams(t, params, referenceQuery("broad", "definition", escape, 1, 16))
+	checkReferenceNull(t, replies["broad"])
 }
 
-func TestServeModuleRootsLooseOverlayIsolation(t *testing.T) {
-	t.Setenv(moduleRootsEnv, "")
+func TestServeModulePathLooseOverlayIsolation(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "project")
+	t.Setenv(mgmtModulePathEnv, root)
 	loose := workspaceTestURI(filepath.Join(base, "app.mcl"))
-	dependency := workspaceTestURI(putDiscoveryInput(t, root, "private.mcl", "$value = true\n"))
+	dependency := workspaceTestURI(putDiscoveryInput(t, root, "sample/component/main.mcl", "$value = true\n"))
 	send, receive := compilerDiagnosticSession(t, root)
-	send(t, openReferenceDocument(loose, 1, "import \"project/private.mcl\" as component\nif $component.value {}\n"))
+	send(t, openReferenceDocument(loose, 1, "import \"project/sample/component/main.mcl\" as component\nif $component.value {}\n"))
 	expectCompilerDiagnostic(t, receive(t), loose, "1", "escapes its workspace or module root")
 	send(t, completionQuery("escaped-completion", loose, position{1, 14}))
 	absentCompletions(t, completionTestItems(t, receive(t)), "value")
-	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"moduleRoots":[%q]}}}`, root))
 	send(t, referenceQuery("escaped-definition", "definition", loose, 1, 16))
 	checkReferenceNull(t, receive(t))
-	send(t, changeReferenceDocument(loose, 2, "import \"private.mcl\" as component\nif $component.value {}\n"))
+	send(t, changeReferenceDocument(loose, 2, "import \"sample/component\" as component\nif $component.value {}\n"))
 	expectCompilerDiagnosticsClear(t, receive(t), loose, "2")
 	send(t, referenceQuery("configured-definition", "definition", loose, 1, 16))
 	checkReferenceLocation(t, receive(t), dependency, referenceLocation(dependency, 0, 1, 6).Range)
 }
 
-func TestServeModuleRootsLooseMetadataIsolation(t *testing.T) {
-	t.Setenv(moduleRootsEnv, "")
+func TestServeModulePathLooseMetadataIsolation(t *testing.T) {
 	base := t.TempDir()
 	modules := filepath.Join(base, "deps")
 	workspace := filepath.Join(modules, "example.test", "lib")
@@ -194,29 +240,34 @@ func TestServeModuleRootsLooseMetadataIsolation(t *testing.T) {
 	putDiscoveryInput(t, workspace, "main.mcl", "$value = true\n")
 	metadata := workspaceTestURI(filepath.Join(base, "metadata.yaml"))
 	main := workspaceTestURI(filepath.Join(base, "main.mcl"))
-	replies := serveReferenceSessionWithParams(t,
-		fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(workspace)),
-		openReferenceDocument(metadata, 1, "main: main.mcl\npath: deps/\n"),
-		openReferenceDocument(main, 1, "import \"https://example.test/lib\" as component\nif $component.value {}\n"),
-		completionQuery("escaped", main, position{1, 14}),
-		fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{"moduleRoots":[%q]}}}`, modules),
-		completionQuery("configured", main, position{1, 14}),
-	)
-	absentCompletions(t, completionTestItems(t, replies["escaped"]), "value")
-	needCompletionItem(t, completionTestItems(t, replies["configured"]), "value", completionVariable)
+	for _, modulePath := range []string{"", modules} {
+		t.Setenv(mgmtModulePathEnv, modulePath)
+		replies := serveReferenceSessionWithParams(t,
+			fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(workspace)),
+			openReferenceDocument(metadata, 1, "main: main.mcl\npath: deps/\n"),
+			openReferenceDocument(main, 1, "import \"https://example.test/lib\" as component\nif $component.value {}\n"),
+			completionQuery("completion", main, position{1, 14}),
+		)
+		items := completionTestItems(t, replies["completion"])
+		if modulePath == "" {
+			absentCompletions(t, items, "value")
+		} else {
+			needCompletionItem(t, items, "value", completionVariable)
+		}
+	}
 }
 
-func TestServeModuleRootsRenameSharedWorkspace(t *testing.T) {
-	t.Setenv(moduleRootsEnv, "")
+func TestServeModulePathRenameSharedWorkspace(t *testing.T) {
 	a, b := t.TempDir(), t.TempDir()
 	modules := filepath.Join(a, "packages")
+	t.Setenv(mgmtModulePathEnv, modules)
 	dep := workspaceTestURI(putDiscoveryInput(t, modules, "sample/component/main.mcl", "$value = true\n"))
 	const text = "import \"sample/component\" as component\nif $component.value {}\n"
 	first := workspaceTestURI(putDiscoveryInput(t, a, "first.mcl", text+"$private = true\n"))
 	second := workspaceTestURI(putDiscoveryInput(t, b, "second.mcl", text))
 	loose := workspaceTestURI(filepath.Join(t.TempDir(), "loose.mcl"))
 	replies := serveReferenceSessionWithParams(t,
-		fmt.Sprintf(`{"workspaceFolders":[{"uri":%q},{"uri":%q}],"initializationOptions":{"moduleRoots":[%q]}}`, workspaceTestURI(a), workspaceTestURI(b), modules),
+		fmt.Sprintf(`{"workspaceFolders":[{"uri":%q},{"uri":%q}]}`, workspaceTestURI(a), workspaceTestURI(b)),
 		openReferenceDocument(loose, 1, text),
 		findReferenceQuery("references", first, position{1, 16}, true),
 		renameQuery("rename", first, 1, 16, "ready"),

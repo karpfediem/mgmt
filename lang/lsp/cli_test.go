@@ -50,7 +50,7 @@ panic("validation must not execute this statement")
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if found, err := ValidateCLI(t.Context(), entry, "", nil, true, &out); found || err != nil || out.String() != "[]\n" {
+	if found, err := ValidateCLI(t.Context(), entry, "", true, &out); found || err != nil || out.String() != "[]\n" {
 		t.Fatalf("valid program: diagnostics %v, error %v, output %q", found, err, &out)
 	}
 	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
@@ -64,7 +64,7 @@ func TestValidateCLIExplicitFileOutsideWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if found, err := ValidateCLI(t.Context(), entry, t.TempDir(), nil, false, &out); !found || err != nil || !strings.Contains(out.String(), "$missing") {
+	if found, err := ValidateCLI(t.Context(), entry, t.TempDir(), false, &out); !found || err != nil || !strings.Contains(out.String(), "$missing") {
 		t.Fatalf("explicit file outside the root: diagnostics %v, error %v, output %q", found, err, &out)
 	}
 }

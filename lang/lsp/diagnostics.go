@@ -85,13 +85,9 @@ type diagnosticProgram struct {
 
 const watchedFilesMethod = "workspace/didChangeWatchedFiles"
 
-type watchRegistrationKey struct {
+type fileWatchRegistration struct {
 	ID     string `json:"id"`
 	Method string `json:"method"`
-}
-
-type fileWatchRegistration struct {
-	watchRegistrationKey
 	RegisterOptions struct {
 		Watchers [2]fileWatcher `json:"watchers"`
 	} `json:"registerOptions"`
@@ -106,139 +102,49 @@ type relativeWatchPattern struct {
 	Pattern string `json:"pattern"`
 }
 
-type moduleRootWatch struct {
-	root string
-	key  watchRegistrationKey
-}
-
-type moduleRootWatches struct {
-	enabled, ready, workspaceCovered bool
-	sequence                         uint64
-	active                           []moduleRootWatch
-}
-
-func (s *server) writeWatchRequest(id, method string, params any) error {
-	return writeFrame(s.out, struct {
-		JSONRPC string `json:"jsonrpc"`
-		ID      string `json:"id"`
-		Method  string `json:"method"`
-		Params  any    `json:"params"`
-	}{jsonRPCVersion, id, method, params})
-}
-
-func (s *server) registerFileWatches(id string, registrations []fileWatchRegistration) error {
-	return s.writeWatchRequest(id, "client/registerCapability", struct {
-		Registrations []fileWatchRegistration `json:"registrations"`
-	}{registrations})
-}
-
-func newFileWatchRegistration(key watchRegistrationKey, baseURI string) fileWatchRegistration {
-	r := fileWatchRegistration{watchRegistrationKey: key}
+func (s *server) registerFileWatch(id, baseURI string) error {
+	registration := fileWatchRegistration{ID: id, Method: watchedFilesMethod}
 	for i, glob := range [...]string{"**/*.mcl", "**/" + interfaces.MetadataFilename} {
 		var pattern any = glob
 		if baseURI != "" {
 			pattern = relativeWatchPattern{BaseURI: baseURI, Pattern: glob}
 		}
-		r.RegisterOptions.Watchers[i] = fileWatcher{GlobPattern: pattern}
+		registration.RegisterOptions.Watchers[i] = fileWatcher{GlobPattern: pattern}
 	}
-	return r
+	type params struct {
+		Registrations [1]fileWatchRegistration `json:"registrations"`
+	}
+	return writeFrame(s.out, struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      string `json:"id"`
+		Method  string `json:"method"`
+		Params  params `json:"params"`
+	}{jsonRPCVersion, id, "client/registerCapability", params{[1]fileWatchRegistration{registration}}})
 }
 
 func (s *server) initializeWatchers() error {
-	watches := &s.moduleRootWatches
-	if watches.ready {
+	if !s.watchWorkspaceFiles || s.watchersInitialized {
 		return nil
 	}
-	watches.ready = true
-	if s.watchWorkspaceFiles {
-		registered, err := s.registerWorkspaceWatchers()
-		if err != nil {
-			return err
-		}
-		watches.workspaceCovered = registered
-	}
-	return s.updateModuleRootWatchers()
-}
-
-func (s *server) registerWorkspaceWatchers() (bool, error) {
-	if len(s.roots) == 0 {
-		return false, nil // there are no saved workspace inputs to watch
-	}
-	for _, root := range s.roots {
-		if filepath.Dir(root) == root {
-			return false, nil // do not ask the client to watch a volume root
-		}
-	}
-	const id = "mgmt-workspace-inputs"
-	key := watchRegistrationKey{ID: id, Method: watchedFilesMethod}
-	err := s.registerFileWatches(id, []fileWatchRegistration{newFileWatchRegistration(key, "")})
-	return err == nil, err
-}
-
-func (w *moduleRootWatches) nextID() string {
-	w.sequence++
-	return fmt.Sprintf("mgmt-module-inputs-%d", w.sequence)
-}
-
-func (s *server) updateModuleRootWatchers() error {
-	watches := &s.moduleRootWatches
-	if !watches.enabled || !watches.ready {
-		return nil
-	}
-	var removed []watchRegistrationKey
-	watches.active = slices.DeleteFunc(watches.active, func(watch moduleRootWatch) bool {
-		if slices.Contains(s.moduleRoots, watch.root) && s.needsModuleRootWatch(watch.root) {
-			return false
-		}
-		removed = append(removed, watch.key)
-		return true
+	s.watchersInitialized = true
+	workspaceWatched := len(s.roots) != 0 && !slices.ContainsFunc(s.roots, func(root string) bool {
+		return filepath.Dir(root) == root // never watch a volume root
 	})
-	if len(removed) != 0 {
-		if err := s.writeWatchRequest(watches.nextID(), "client/unregisterCapability", struct {
-			// This spelling is part of the LSP wire format.
-			Unregistrations []watchRegistrationKey `json:"unregisterations"`
-		}{removed}); err != nil {
+	if workspaceWatched {
+		if err := s.registerFileWatch("mgmt-workspace-inputs", ""); err != nil {
 			return err
 		}
 	}
-	var added []fileWatchRegistration
-	for _, root := range s.moduleRoots {
-		if !s.needsModuleRootWatch(root) || slices.ContainsFunc(watches.active, func(watch moduleRootWatch) bool {
-			return watch.root == root
-		}) {
-			continue
-		}
-		baseURI := (&url.URL{Scheme: "file", Path: filepath.ToSlash(root)}).String()
-		key := watchRegistrationKey{ID: watches.nextID(), Method: watchedFilesMethod}
-		added = append(added, newFileWatchRegistration(key, baseURI))
-		watches.active = append(watches.active, moduleRootWatch{root: root, key: key})
-	}
-	if len(added) == 0 {
+	if s.modulePath == "" || !s.watchRelativeFiles {
 		return nil
 	}
-	return s.registerFileWatches(watches.nextID(), added)
-}
-
-func (s *server) needsModuleRootWatch(root string) bool {
-	if filepath.Dir(root) == root {
-		return false // Never request a watch on an entire volume.
+	if workspaceWatched && slices.ContainsFunc(s.roots, func(root string) bool {
+		return root == s.modulePath || workspacePathWithin(root, s.modulePath)
+	}) {
+		return nil // the workspace watcher already covers this subtree
 	}
-	// A volume workspace suppresses the broad workspace watch altogether.
-	// It must not also prevent bounded watches for explicit module roots.
-	if s.moduleRootWatches.workspaceCovered {
-		for _, workspace := range s.roots {
-			if root == workspace || workspacePathWithin(workspace, root) {
-				return false
-			}
-		}
-	}
-	for _, configured := range s.moduleRoots {
-		// If another explicit root already covers this subtree, one watch is enough.
-		if filepath.Dir(configured) != configured && workspacePathWithin(configured, root) {
-			return false
-		}
-	}
-	return true
+	baseURI := (&url.URL{Scheme: "file", Path: filepath.ToSlash(s.modulePath)}).String()
+	return s.registerFileWatch("mgmt-module-inputs", baseURI)
 }
 
 func (c diagnosticCheck) affected(changed map[string]struct{}) bool {

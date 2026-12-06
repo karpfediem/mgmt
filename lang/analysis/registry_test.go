@@ -67,12 +67,12 @@ panic(false, "debug")
 	const other = modules + "/project/other/main.mcl"
 	const definition = "func printf($text str) str { $text }\n"
 	compiler := analysis.NewWorkspaceSnapshotWithImports(root, map[string]string{
-		entry:                                    text,
-		external:                                 definition,
-		other:                                    definition,
+		entry:                                  text,
+		external:                               definition,
+		other:                                  definition,
 		modules + "/project/fmt/metadata.yaml":   "main: main.mcl\n",
 		modules + "/project/other/metadata.yaml": "main: main.mcl\n",
-	}, nil, analysis.WorkspaceImports{WorkspaceRoots: []string{root}, ModuleRoots: []string{modules}})
+	}, nil, analysis.WorkspaceImports{WorkspaceRoots: []string{root}, ModulePath: modules})
 	result, err := compiler.Bindings(context.Background(), entry)
 	if err != nil {
 		t.Fatal(err)

@@ -217,7 +217,7 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 		defer imports.close()
 		documents.importClass = imports.importClass
 	}
-	if len(s.roots) != 0 || len(s.moduleRoots) != 0 {
+	if len(s.roots) != 0 || s.modulePath != "" {
 		workspace := s.workspaceCandidates(ctx, snapshot, filename)
 		if workspace != nil {
 			if workspace.incomplete {
@@ -237,7 +237,7 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 	if snapshot.uris[filename] != uri {
 		return nil, nil
 	}
-	if len(s.moduleRoots) != 0 {
+	if s.modulePath != "" {
 		if g := s.forwardWorkspace(ctx, filename); g != nil {
 			defer g.close()
 			g.addEntry(g.metadataEntry(filename))

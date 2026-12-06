@@ -103,27 +103,27 @@ func (d *workspaceDiscovery) visitDependents(target string, visit func(*workspac
 }
 
 func (s *server) workspaceCandidates(ctx context.Context, snapshot *referenceSnapshot, target string) *workspaceDiscovery {
-	return s.workspace.candidates(ctx, s.roots, snapshot.files, snapshot.ambiguous, target, s.moduleRoots...)
+	return s.workspace.candidates(ctx, s.roots, s.modulePath, snapshot.files, snapshot.ambiguous, target)
 }
 
 func (s *server) sharedModuleSource(path string) bool {
-	return slices.ContainsFunc(s.moduleRoots, func(root string) bool { return workspacePathWithin(root, path) })
+	return workspacePathWithin(s.modulePath, path)
 }
 
 func (s *server) sharedWorkspaceCandidates(ctx context.Context, snapshot *referenceSnapshot, target string) *workspaceDiscovery {
-	return s.workspace.discover(ctx, s.roots, s.moduleRoots, snapshot.files, snapshot.ambiguous, target, true)
+	return s.workspace.discover(ctx, s.roots, s.modulePath, snapshot.files, snapshot.ambiguous, target, true)
 }
 
-func (i *workspaceIndex) candidates(ctx context.Context, roots []string, overlay map[string]string, ambiguous map[string]bool, target string, moduleRoots ...string) *workspaceDiscovery {
-	return i.discover(ctx, roots, moduleRoots, overlay, ambiguous, target, slices.ContainsFunc(moduleRoots, func(root string) bool { return workspacePathWithin(root, target) }))
+func (i *workspaceIndex) candidates(ctx context.Context, roots []string, modulePath string, overlay map[string]string, ambiguous map[string]bool, target string) *workspaceDiscovery {
+	return i.discover(ctx, roots, modulePath, overlay, ambiguous, target, workspacePathWithin(modulePath, target))
 }
 
-func (i *workspaceIndex) discover(ctx context.Context, roots, moduleRoots []string, overlay map[string]string, ambiguous map[string]bool, target string, shared bool) *workspaceDiscovery {
+func (i *workspaceIndex) discover(ctx context.Context, roots []string, modulePath string, overlay map[string]string, ambiguous map[string]bool, target string, shared bool) *workspaceDiscovery {
 	if ctx.Err() != nil || filepath.Ext(target) != interfaces.DotFileNameExtension {
 		return nil
 	}
 	target = filepath.Clean(target)
-	w := i.configuredInputs(ctx, roots, moduleRoots, overlay, ambiguous, target, false)
+	w := i.configuredInputs(ctx, roots, modulePath, overlay, ambiguous, target, false)
 	if w == nil {
 		return nil
 	}
@@ -135,8 +135,7 @@ func (i *workspaceIndex) discover(ctx context.Context, roots, moduleRoots []stri
 		scanRoots = []string{w.rootPath}
 	}
 	consider := func(name string) bool {
-		if !shared && !workspacePathWithin(w.rootPath, name) &&
-			!slices.ContainsFunc(moduleRoots, func(root string) bool { return workspacePathWithin(root, name) }) {
+		if !shared && !workspacePathWithin(w.rootPath, name) && !workspacePathWithin(modulePath, name) {
 			return false
 		}
 		return workspacePathWithin(w.boundary(name), name)
@@ -209,17 +208,17 @@ func (s *server) forwardWorkspaceWithIndex(ctx context.Context, index *workspace
 		return nil
 	}
 	snapshot := s.snapshot()
-	w := index.configuredInputs(ctx, s.roots, s.moduleRoots, snapshot.files, snapshot.ambiguous, target, true)
+	w := index.configuredInputs(ctx, s.roots, s.modulePath, snapshot.files, snapshot.ambiguous, target, true)
 	if w == nil {
 		return nil
 	}
 	return newWorkspaceGraph(w)
 }
 
-func (i *workspaceIndex) configuredInputs(ctx context.Context, roots, moduleRoots []string, overlay map[string]string, ambiguous map[string]bool, target string, forward bool) *workspaceInputs {
+func (i *workspaceIndex) configuredInputs(ctx context.Context, roots []string, modulePath string, overlay map[string]string, ambiguous map[string]bool, target string, forward bool) *workspaceInputs {
 	root := openDiscoveryRoot(roots, target)
-	if root == nil {
-		root = openDiscoveryRoot(moduleRoots, target)
+	if root == nil && workspacePathWithin(modulePath, target) {
+		root, _ = openGuardedRoot(modulePath)
 	}
 	overlayRoot := ""
 	if root == nil {
@@ -229,9 +228,7 @@ func (i *workspaceIndex) configuredInputs(ctx context.Context, roots, moduleRoot
 		overlayRoot = filepath.Dir(target)
 	}
 	w := i.inputs(ctx, overlayRoot, root, overlay, ambiguous)
-	w.imports.ModuleRoots = moduleRoots
-	w.imports.WorkspaceRoots = nil
-	w.imports.OverlayRoots = nil
+	w.imports = analysis.WorkspaceImports{ModulePath: modulePath}
 	for _, path := range roots {
 		if filepath.IsAbs(path) && filepath.Dir(path) != path {
 			w.imports.WorkspaceRoots = append(w.imports.WorkspaceRoots, path)

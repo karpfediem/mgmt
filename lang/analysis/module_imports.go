@@ -42,11 +42,11 @@ import (
 // WorkspaceImports is the immutable import policy shared by guarded discovery
 // and compilation of its captured sources. The nearest workspace or module
 // root sets the local import boundary regardless of which projects are
-// inventoried. ModuleRoots replace the default module search directory, in
-// order, without overriding metadata's own module paths.
+// inventoried. ModulePath replaces each workspace's default module directory
+// without overriding metadata's own module paths.
 type WorkspaceImports struct {
 	WorkspaceRoots []string
-	ModuleRoots    []string
+	ModulePath     string
 	OverlayRoots   []string // editor buffers only; never disk authorities
 }
 
@@ -60,12 +60,13 @@ func (p WorkspaceImports) Boundary(base string) string {
 }
 
 func (p WorkspaceImports) diskBoundary(base string) string {
-	var best string
-	for _, roots := range [][]string{p.WorkspaceRoots, p.ModuleRoots} {
-		for _, root := range roots {
-			if containsDirectory(root, base) && len(root) > len(best) {
-				best = root
-			}
+	best := ""
+	if containsDirectory(p.ModulePath, base) {
+		best = p.ModulePath
+	}
+	for _, root := range p.WorkspaceRoots {
+		if len(root) > len(best) && containsDirectory(root, base) {
+			best = root
 		}
 	}
 	return best
@@ -121,8 +122,18 @@ func (p WorkspaceImports) AllowsRelative(base, name string) bool {
 	return disk != "" || p.diskBoundary(filepath.Join(base, name)) == ""
 }
 
-// Resolve selects an import with the native metadata search order and the
-// explicitly configured fallback roots. exists must also report blocked files
+func (p WorkspaceImports) modulePath(base string) string {
+	if p.ModulePath != "" {
+		return p.ModulePath
+	}
+	if root := p.diskBoundary(filepath.Clean(base)); root != "" {
+		return filepath.Join(root, interfaces.ModuleDirectory)
+	}
+	return ""
+}
+
+// Resolve selects an import with the native metadata search order followed by
+// the selected module directory. exists must also report blocked files
 // as present; an unreadable higher-priority module must not select another.
 func (p WorkspaceImports) Resolve(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData, exists func(string) bool) (string, error) {
 	if imp.IsLocal {
@@ -131,13 +142,7 @@ func (p WorkspaceImports) Resolve(base string, metadata *interfaces.Metadata, im
 	if !filepath.IsLocal(imp.Path) {
 		return "", fmt.Errorf("module import %q escapes its module root", imp.Name)
 	}
-	roots := p.ModuleRoots
-	if len(roots) == 0 {
-		if root := p.diskBoundary(filepath.Clean(base)); root != "" {
-			roots = []string{filepath.Join(root, interfaces.ModuleDirectory)}
-		}
-	}
-	paths, err := interfaces.FindModuleSearchPathList(metadata, base, roots)
+	paths, err := interfaces.FindModuleSearchPathList(metadata, base, p.modulePath(base))
 	if err != nil {
 		return "", err
 	}
@@ -202,19 +207,12 @@ func (p WorkspaceImports) resolveLocal(base string, metadata *interfaces.Metadat
 			return target, nil
 		}
 	}
-	if filepath.IsLocal(name) && !strings.ContainsRune(name, 0) {
-		for _, root := range p.ModuleRoots {
-			if root != dir {
-				if target := probe(root); target != "" {
-					return target, nil
-				}
-			}
-		}
-		if len(p.ModuleRoots) == 0 {
-			if root := p.diskBoundary(dir); root != "" {
-				if target := probe(filepath.Join(root, interfaces.ModuleDirectory)); target != "" {
-					return target, nil
-				}
+	// Only the editor's namespace/module shorthand consults the module path.
+	// Native local files and directories are always relative to their importer.
+	if imp.IsSystem && filepath.IsLocal(name) && !strings.ContainsRune(name, 0) {
+		if root := p.modulePath(dir); root != "" && root != dir {
+			if target := probe(root); target != "" {
+				return target, nil
 			}
 		}
 	}
