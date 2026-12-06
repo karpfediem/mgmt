@@ -384,23 +384,29 @@ func TestServeWorkspaceDefinitionUsesMetadataOverlay(t *testing.T) {
 	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
 	replies := serveReferenceSessionWithParams(t, params,
 		referenceQuery("saved", "definition", appURI, 1, 8),
+		referenceQuery("saved-import", "definition", appURI, 0, 9),
 		findReferenceQuery("closed-export", workspaceTestURI(export), position{0, 1}, false),
 		openReferenceDocument(metaURI, 1, "main: main.mcl\n"),
 		referenceQuery("overlay", "definition", appURI, 1, 8),
+		referenceQuery("overlay-import", "definition", appURI, 0, 9),
 		findReferenceQuery("old-export", workspaceTestURI(export), position{0, 1}, false),
 		openReferenceDocument(strings.Replace(metaURI, "file:///", "file://localhost/", 1), 1, "main: nested/export.mcl\n"),
 		referenceQuery("conflicting-overlays", "definition", appURI, 1, 8),
+		referenceQuery("conflicting-import", "definition", appURI, 0, 9),
 	)
 	for id, path := range map[string]string{"saved": export, "overlay": fallback} {
 		want := workspaceLocation(path, 0, 1, 6)
 		checkReferenceLocation(t, replies[id], want.URI, want.Range)
+		checkReferenceLocation(t, replies[id+"-import"], want.URI, sourceRange{})
 	}
 	checkReferenceLocations(t, replies["closed-export"], workspaceLocation(app, 1, 7, 17))
 	checkReferenceLocations(t, replies["old-export"])
 	checkReferenceNull(t, replies["conflicting-overlays"])
+	checkReferenceNull(t, replies["conflicting-import"])
 }
 
 func TestServeWorkspaceDoesNotChooseAmbiguousDefinition(t *testing.T) {
+	t.Setenv(mgmtModulePathEnv, "")
 	root := t.TempDir()
 	sharedDir := filepath.Join(root, "shared")
 	if err := os.Mkdir(sharedDir, 0755); err != nil {
@@ -426,19 +432,25 @@ func TestServeWorkspaceDoesNotChooseAmbiguousDefinition(t *testing.T) {
 	bURI := workspaceTestURI(filepath.Join(root, "b", "start.mcl"))
 	replies := serveReferenceSessionWithParams(t, params,
 		referenceQuery("a-caller", "definition", aURI, 1, 8),
+		referenceQuery("a-import", "definition", aURI, 0, 12),
 		referenceQuery("b-caller", "definition", bURI, 1, 8),
 		referenceQuery("ambiguous-use", "definition", sharedURI, 1, 10),
+		referenceQuery("ambiguous-import", "definition", sharedURI, 0, 14),
 		findReferenceQuery("ambiguous-references", sharedURI, position{1, 10}, true),
 		openReferenceDocument(workspaceTestURI(filepath.Join(root, "b", "metadata.yaml")), 1, "main: start.mcl\npath: absent/\n"),
 		referenceQuery("only-a-resolves", "definition", sharedURI, 1, 10),
+		referenceQuery("only-a-import", "definition", sharedURI, 0, 14),
 	)
 	sharedDecl := workspaceLocation(shared, 1, 1, 6)
 	checkReferenceLocation(t, replies["a-caller"], sharedDecl.URI, sharedDecl.Range)
+	checkReferenceLocation(t, replies["a-import"], sharedDecl.URI, sourceRange{})
 	checkReferenceLocation(t, replies["b-caller"], sharedDecl.URI, sharedDecl.Range)
 	checkReferenceNull(t, replies["ambiguous-use"])
+	checkReferenceNull(t, replies["ambiguous-import"])
 	checkReferenceLocations(t, replies["ambiguous-references"])
 	aExport := workspaceLocation(filepath.Join(root, "a", "vendor", "example.invalid", "pkg", "export.mcl"), 0, 1, 6)
 	checkReferenceLocation(t, replies["only-a-resolves"], aExport.URI, aExport.Range)
+	checkReferenceLocation(t, replies["only-a-import"], aExport.URI, sourceRange{})
 }
 
 func TestServeWorkspaceCallableReferences(t *testing.T) {
@@ -756,4 +768,86 @@ func benchmarkWorkspaceAnalysis(b *testing.B, f workspaceFixture, queryPath stri
 	b.ReportMetric(float64(scope.Nanoseconds())/float64(b.N), "scope-ns/op")
 	b.ReportMetric(float64(unify.Nanoseconds())/float64(b.N), "unify-ns/op")
 	b.ReportMetric(float64(index.Nanoseconds())/float64(b.N), "index-ns/op")
+}
+
+func TestServeWorkspaceImportPathDefinitionHandoff(t *testing.T) {
+	const provisioner = "lang/core/embedded/provisioner/"
+	top, err := os.ReadFile("../core/embedded/provisioner/top.mcl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix, _, ok := strings.Cut(string(top), `import "handoff/"`)
+	if !ok {
+		t.Fatal(`provisioner top.mcl no longer imports "handoff/"`)
+	}
+	root := t.TempDir()
+	main := workspaceTestURI(putDiscoveryInput(t, root, provisioner+"top.mcl", string(top)))
+	handoff := putDiscoveryInput(t, root, provisioner+"handoff/main.mcl", "class host($name str) {}\n")
+	putDiscoveryInput(t, root, provisioner+"handoff.mcl", "class host($name str) {}\n")
+	send, receive := serveWorkspaceTrace(t)
+	send(t, (workspaceFixture{root: root}).initialize())
+	if reply := receive(t); reply.Error != nil {
+		t.Fatalf("initialize: %+v", reply)
+	}
+	line := strings.Count(prefix, "\n")
+	send(t, referenceQuery("handoff", "definition", main, line, 12))
+	checkReferenceLocation(t, receive(t), workspaceTestURI(handoff), sourceRange{})
+	if err := os.Remove(handoff); err != nil {
+		t.Fatal(err)
+	}
+	send(t, referenceQuery("missing-handoff", "definition", main, line, 12))
+	checkReferenceNull(t, receive(t))
+}
+
+func TestServeWorkspaceImportPathDefinitionConfinement(t *testing.T) {
+	root, external := t.TempDir(), t.TempDir()
+	outside := putDiscoveryInput(t, external, "main.mcl", "$value = true\n")
+	putDiscoveryInput(t, root, "actual.mcl", "$value = true\n")
+	putDiscoveryInput(t, root, "pkg/main.mcl", "$value = false\n")
+	putDiscoveryInput(t, root, "pkg/metadata.yaml", "main: absent.mcl\n")
+	putDiscoveryInput(t, root, "blocked/main.mcl", "$value = false\n")
+	if err := os.Symlink(outside, filepath.Join(root, "blocked", "metadata.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, filepath.Join(root, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	main := workspaceTestURI(putDiscoveryInput(t, root, "app.mcl", `import "actual.mcl" as actual
+import "missing.mcl"
+import "pkg/"
+import "blocked/"
+import "linked/"
+$path = "actual.mcl"
+# import "actual.mcl"
+`))
+	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
+	replies := serveReferenceSessionWithParams(t, params,
+		referenceQuery("file", "definition", main, 0, 10),
+		referenceQuery("alias", "definition", main, 0, 25),
+		referenceQuery("missing", "definition", main, 1, 10),
+		referenceQuery("missing-main", "definition", main, 2, 9),
+		referenceQuery("blocked-metadata", "definition", main, 3, 10),
+		referenceQuery("linked-directory", "definition", main, 4, 10),
+		referenceQuery("ordinary-string", "definition", main, 5, 12),
+		referenceQuery("comment", "definition", main, 6, 12),
+	)
+	checkReferenceLocation(t, replies["file"], workspaceTestURI(filepath.Join(root, "actual.mcl")), sourceRange{})
+	for _, id := range []string{"alias", "missing", "missing-main", "blocked-metadata", "linked-directory", "ordinary-string", "comment"} {
+		checkReferenceNull(t, replies[id])
+	}
+}
+
+func TestServeLooseImportPathDefinitionUsesOnlyOpenFiles(t *testing.T) {
+	t.Setenv(mgmtModulePathEnv, "")
+	root := t.TempDir()
+	dependency := strings.Replace(workspaceTestURI(putDiscoveryInput(t, root, "child/main.mcl", "$value = true\n")), "file:///", "file://localhost/", 1)
+	main := workspaceTestURI(filepath.Join(root, "top.mcl"))
+	replies := serveReferenceSession(t,
+		openReferenceDocument(main, 1, "import \"child/\" as child\n@\n"),
+		referenceQuery("no-disk-authority", "definition", main, 0, 10),
+		openReferenceDocument(dependency, 1, "$value = false\n"),
+		referenceQuery("open-module", "definition", main, 0, 10),
+	)
+	checkReferenceNull(t, replies["no-disk-authority"])
+	checkReferenceLocation(t, replies["open-module"], dependency, sourceRange{})
 }

@@ -531,8 +531,10 @@ func (s *server) notify(ctx context.Context, method string, params json.RawMessa
 		}
 		paths := make(map[string]struct{}, len(p.Changes))
 		for _, change := range p.Changes {
-			if path := inputPath(change.URI); path != "" {
-				paths[path] = struct{}{}
+			// A checkout marker or module-directory link can invalidate a
+			// program even though neither is an editable compiler input.
+			if path := localFilePath(change.URI); path != "" {
+				paths[filepath.Clean(path)] = struct{}{}
 			}
 		}
 		if len(paths) == 0 {

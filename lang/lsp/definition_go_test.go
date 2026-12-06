@@ -153,6 +153,59 @@ func TestServeGoCatalogDefinitionsRequireMatchingExplicitSources(t *testing.T) {
 	}
 }
 
+func TestServeEmbeddedCheckoutImportDefinitions(t *testing.T) {
+	const dir = "lang/core/embedded/provisioner/"
+	const program = "import \"embedded/provisioner\" as prov\n$value = $unbound\n"
+	checkoutSource := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join("..", "..", dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	metadata, main := checkoutSource("metadata.yaml"), checkoutSource("main.mcl")
+	matching := t.TempDir()
+	putDiscoveryInput(t, matching, dir+"metadata.yaml", metadata)
+	entry := putDiscoveryInput(t, matching, dir+"main.mcl", main)
+	missing := t.TempDir()
+	putDiscoveryInput(t, missing, dir+"metadata.yaml", metadata)
+	wrongMain := t.TempDir()
+	putDiscoveryInput(t, wrongMain, dir+"metadata.yaml", metadata)
+	putDiscoveryInput(t, wrongMain, dir+"main.mcl", main+"\n# Different revision.\n")
+	wrongMetadata := t.TempDir()
+	putDiscoveryInput(t, wrongMetadata, dir+"metadata.yaml", "main: other.mcl\n")
+	putDiscoveryInput(t, wrongMetadata, dir+"main.mcl", main)
+	putDiscoveryInput(t, wrongMetadata, dir+"other.mcl", main)
+	escaping := t.TempDir()
+	if err := os.Symlink(filepath.Join(matching, "lang"), filepath.Join(escaping, "lang")); err != nil {
+		t.Fatal(err)
+	}
+
+	workspace := t.TempDir()
+	importer := workspaceTestURI(putDiscoveryInput(t, workspace, "main.mcl", program))
+	putDiscoveryInput(t, workspace, "modules/embedded/provisioner/main.mcl", "$value = true\n")
+	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(workspace))
+	for _, mode := range []struct{ name, root string }{
+		{"matching", matching},
+		{"unset", ""},
+		{"missing entry", missing},
+		{"wrong entry", wrongMain},
+		{"wrong metadata", wrongMetadata},
+		{"escaping symlink", escaping},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Setenv(mgmtSourceDirEnv, mode.root)
+			reply := serveReferenceSessionWithParams(t, params, referenceQuery("import", "definition", importer, 0, 20))["import"]
+			if mode.root == matching {
+				checkReferenceLocation(t, reply, workspaceTestURI(entry), sourceRange{})
+			} else {
+				checkReferenceNull(t, reply)
+			}
+		})
+	}
+}
+
 func TestServeGoCatalogDefinitionsPreferProjectDeclarations(t *testing.T) {
 	const main = "import \"project.mcl\" as fmt\nfunc len($input str) str { $input }\n$text = fmt.printf(\"value\")\n$shadow = len(\"value\")\n"
 	const project = "func printf($input str) str { $input }\n"

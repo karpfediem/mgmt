@@ -232,8 +232,8 @@ type Data struct {
 	// the runtime fs.
 	Modules string
 
-	// ResolveImport optionally resolves local and remote imports against a
-	// caller's confined static workspace rather than the runtime paths.
+	// ResolveImport optionally resolves filesystem imports against a confined
+	// static workspace. System imports always use the compiler's registry.
 	ResolveImport func(base string, metadata *Metadata, info *ImportData) (string, error)
 
 	// Downloader is the interface that must be fulfilled to download

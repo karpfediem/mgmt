@@ -97,7 +97,7 @@ type fileWatchRegistration struct {
 	ID     string `json:"id"`
 	Method string `json:"method"`
 	RegisterOptions struct {
-		Watchers [2]fileWatcher `json:"watchers"`
+		Watchers [3]fileWatcher `json:"watchers"`
 	} `json:"registerOptions"`
 }
 
@@ -112,7 +112,7 @@ type relativeWatchPattern struct {
 
 func (s *server) registerFileWatch(id, baseURI string) error {
 	registration := fileWatchRegistration{ID: id, Method: watchedFilesMethod}
-	for i, glob := range [...]string{"**/*.mcl", "**/" + interfaces.MetadataFilename} {
+	for i, glob := range [...]string{"**/*.mcl", "**/" + interfaces.MetadataFilename, checkoutStateGlob} {
 		var pattern any = glob
 		if baseURI != "" {
 			pattern = relativeWatchPattern{BaseURI: baseURI, Pattern: glob}
@@ -263,8 +263,11 @@ func (s *server) compileDiagnostics(ctx context.Context, filename string, progra
 		check.source = program.source
 	}
 	s.diagnosticInputs.saved, s.diagnosticInputs.open = g.saved, g.open
-	check.inputs = make(map[string]struct{}, len(g.parsed))
+	check.inputs = make(map[string]struct{}, len(g.parsed)+len(g.checkoutInputs))
 	for path := range g.parsed {
+		check.inputs[path] = struct{}{}
+	}
+	for path := range g.checkoutInputs {
 		check.inputs[path] = struct{}{}
 	}
 	if _, ok := g.sources[entry]; !ok || g.incomplete || ctx.Err() != nil {

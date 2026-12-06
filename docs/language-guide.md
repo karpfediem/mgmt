@@ -83,6 +83,14 @@ stage `github.com/purpleidea/mgmt/modules/misc/metadata.yaml` under the project'
 `MGMT_MODULE_PATH` before starting the server. It takes one absolute path
 and replaces the workspace default; it is not a list of search paths.
 
+Use Go to Definition inside a quoted import to open its local MCL source.
+For `"handoff/"` beside `handoff/main.mcl`, it opens that file. If the
+module's `metadata.yaml` selects a different `main`, it opens that entry
+instead. A remote import has a target only if its module is already staged.
+An import such as `"team/tools"` (no scheme, file extension, or trailing slash)
+names a system module. If it is unregistered, the compiler reports an error
+even when `team/tools/main.mcl` or `team/tools.mcl` exists on disk.
+
 Go to Definition, Hover, and Find All References work across local imports,
 including uses in programs that are not open. The server uses the compiler to
 resolve declarations and find all uses of the same declaration, rather than

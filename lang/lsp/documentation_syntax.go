@@ -47,6 +47,7 @@ type docKind uint8
 const (
 	docMetaNamespace docKind = iota + 1
 	docRelationship
+	docEmbeddedImport
 )
 
 type docSpan struct{ start, end int }
@@ -246,7 +247,23 @@ func (f *docFile) targetAt(offset int, result *analysis.Result, filename string,
 	_ = f.program.Apply(func(node interfaces.Node) error {
 		switch node := node.(type) {
 		case *ast.StmtImport:
-			if span := f.importSpan(node, offset); span != (docSpan{}) && f.systemImport(node, result, filename, allowSyntax) {
+			span := f.importPathSpan(node)
+			if span.touches(offset) {
+				if !allowSyntax {
+					module := nativeCatalog().modules[node.Name]
+					if module != nil && module.embedded {
+						if info, _ := docImport(node); info != nil && info.IsSystem {
+							// Registered embedded modules win before any workspace
+							// lookup. Unrelated scope errors do not change that.
+							target = docTarget{Module: module, docSpan: span, kind: docEmbeddedImport}
+							break
+						}
+					}
+				}
+			} else {
+				span = f.importAliasSpan(node, span, offset)
+			}
+			if span != (docSpan{}) && f.systemImport(node, result, filename, allowSyntax) {
 				if module := nativeCatalog().module(node.Name); module != nil {
 					target = docTarget{Module: module, docSpan: span, written: node.Alias}
 				}
@@ -367,7 +384,7 @@ func (f *docFile) systemImport(node *ast.StmtImport, checked *analysis.Result, f
 	return info != nil && info.IsSystem
 }
 
-func (f *docFile) importSpan(imp *ast.StmtImport, offset int) docSpan {
+func (f *docFile) importPathSpan(imp *ast.StmtImport) docSpan {
 	start := f.start(imp)
 	if start < 0 {
 		return docSpan{}
@@ -386,13 +403,14 @@ func (f *docFile) importSpan(imp *ast.StmtImport, offset int) docSpan {
 	if end >= len(f.text) {
 		return docSpan{}
 	}
-	if span := (docSpan{quote + 1, end}); span.touches(offset) {
-		return span
-	}
-	if imp.Alias == "" {
+	return docSpan{quote + 1, end}
+}
+
+func (f *docFile) importAliasSpan(imp *ast.StmtImport, span docSpan, offset int) docSpan {
+	if span == (docSpan{}) || imp.Alias == "" {
 		return docSpan{}
 	}
-	as := f.trivia(end + 1)
+	as := f.trivia(span.end + 1)
 	if !strings.HasPrefix(f.text[as:], "as") {
 		return docSpan{}
 	}

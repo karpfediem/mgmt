@@ -32,6 +32,7 @@ package lsp
 import (
 	"context"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -111,14 +112,14 @@ func (s *server) sharedModuleSource(path string) bool {
 }
 
 func (s *server) sharedWorkspaceCandidates(ctx context.Context, snapshot *referenceSnapshot, target string) *workspaceDiscovery {
-	return s.workspace.discover(ctx, s.roots, s.modulePath, snapshot.files, snapshot.ambiguous, target, true)
+	return s.workspace.discover(ctx, s.roots, s.modulePath, snapshot.files, snapshot.ambiguous, target, true, nil)
 }
 
 func (i *workspaceIndex) candidates(ctx context.Context, roots []string, modulePath string, overlay map[string]string, ambiguous map[string]bool, target string) *workspaceDiscovery {
-	return i.discover(ctx, roots, modulePath, overlay, ambiguous, target, workspacePathWithin(modulePath, target))
+	return i.discover(ctx, roots, modulePath, overlay, ambiguous, target, workspacePathWithin(modulePath, target), nil)
 }
 
-func (i *workspaceIndex) discover(ctx context.Context, roots []string, modulePath string, overlay map[string]string, ambiguous map[string]bool, target string, shared bool) *workspaceDiscovery {
+func (i *workspaceIndex) discover(ctx context.Context, roots []string, modulePath string, overlay map[string]string, ambiguous map[string]bool, target string, shared bool, definition *workspaceImportQuery) *workspaceDiscovery {
 	if ctx.Err() != nil || filepath.Ext(target) != interfaces.DotFileNameExtension {
 		return nil
 	}
@@ -141,6 +142,7 @@ func (i *workspaceIndex) discover(ctx context.Context, roots []string, modulePat
 		return workspacePathWithin(w.boundary(name), name)
 	}
 	g := newWorkspaceGraph(w)
+	g.definition = definition
 
 	// Always consider the query source (even when it lives in an excluded
 	// directory, or the inventory hits its limit).
@@ -293,14 +295,81 @@ func parseWorkspaceSyntax(name, text string) *workspaceSyntax {
 	}
 	_ = program.Apply(func(node interfaces.Node) error {
 		if statement, ok := node.(*ast.StmtImport); ok {
-			if imp, err := langUtil.ParseImportName(statement.Name); err == nil &&
-				(!imp.IsSystem || strings.ContainsRune(imp.Name, '/') && !completionSystemModules()[imp.Name]) {
+			if imp := workspaceImport(statement.Name); imp != nil {
 				file.imports = append(file.imports, imp)
 			}
 		}
 		return nil
 	})
 	return file
+}
+
+// Only filesystem imports contribute edges to the workspace graph.
+func workspaceImport(name string) *interfaces.ImportData {
+	imp, err := langUtil.ParseImportName(name)
+	if err != nil || imp.IsSystem {
+		return nil
+	}
+	return imp
+}
+
+type workspaceImportQuery struct {
+	source      string
+	position    position
+	selected    *interfaces.ImportData
+	checked     bool
+	hasMetadata bool
+	targets     []workspaceImportTarget
+}
+
+type workspaceImportTarget struct {
+	source string
+	plain  *workspaceProgram // nil when the importer is a metadata main
+}
+
+func (q *workspaceImportQuery) at(text string) *interfaces.ImportData {
+	if q.checked {
+		return q.selected
+	}
+	q.checked = true
+	offset, ok := offsetAt(text, q.position)
+	if !ok || !strings.Contains(text, "import") {
+		return nil
+	}
+	file := parseDocFile(text, offset)
+	if file == nil {
+		return nil
+	}
+	_ = file.program.Apply(func(node interfaces.Node) error {
+		if imp, ok := node.(*ast.StmtImport); ok && file.importPathSpan(imp).touches(offset) {
+			q.selected = workspaceImport(imp.Name)
+		}
+		return nil
+	})
+	return q.selected
+}
+
+func (q *workspaceImportQuery) location(d *workspaceDiscovery, snapshot *referenceSnapshot) any {
+	var path string
+	for _, target := range q.targets {
+		if q.hasMetadata && target.plain != nil && len(target.plain.importers) == 0 {
+			// A metadata-owned main is also inventoried as a plain file.
+			// Do not let that artificial entry bypass the module search order.
+			continue
+		}
+		if path != "" && path != target.source {
+			return nil // caller metadata selects different modules for this import
+		}
+		path = target.source
+	}
+	if path == "" {
+		return nil
+	}
+	uri := snapshot.uris[path]
+	if uri == "" {
+		uri, _ = workspaceSource(d, path)
+	}
+	return location{URI: uri}
 }
 
 // The same path may resolve remote imports differently under different parent
@@ -318,10 +387,12 @@ type workspaceProgram struct {
 
 type workspaceGraph struct {
 	*workspaceInputs
-	states map[workspaceProgramKey]*workspaceProgram
-	active  map[string]bool
-	byFile  map[string][]*workspaceProgram
-	plain   interfaces.Metadata // single-file input: no implicit module path
+	states         map[workspaceProgramKey]*workspaceProgram
+	active         map[string]bool
+	byFile         map[string][]*workspaceProgram
+	plain          interfaces.Metadata // single-file input: no implicit module path
+	definition     *workspaceImportQuery
+	checkoutInputs map[string]struct{}
 }
 
 func newWorkspaceGraph(w *workspaceInputs) *workspaceGraph {
@@ -380,6 +451,22 @@ func (g *workspaceGraph) addEntry(input string) {
 	}
 }
 
+// programSource selects the MCL source for a guarded compiler input. A
+// selected metadata file with no readable main never falls back to main.mcl.
+func (g *workspaceGraph) programSource(name string, file *workspaceSyntax) (string, *workspaceSyntax) {
+	if filepath.Base(name) != interfaces.MetadataFilename {
+		return name, file
+	}
+	if file == nil || file.metadata == nil {
+		return "", nil
+	}
+	source := filepath.Join(filepath.Dir(name), file.metadata.Main)
+	if filepath.Ext(source) != interfaces.DotFileNameExtension {
+		return "", nil
+	}
+	return source, g.read(source)
+}
+
 func (g *workspaceGraph) visit(input string, parent *interfaces.Metadata, depth int) *workspaceProgram {
 	if g.incomplete || g.ctx.Err() != nil {
 		return nil
@@ -411,18 +498,14 @@ func (g *workspaceGraph) visit(input string, parent *interfaces.Metadata, depth 
 	base := filepath.Dir(name) + string(filepath.Separator)
 	metadata := interfaces.Metadata{Main: filepath.Base(name)}
 	childParent := &g.plain
-	source := name
+	source, main := g.programSource(name, file)
+	if main == nil {
+		return nil
+	}
 	if isMetadata {
 		metadata = *file.metadata
 		metadata.Metadata = parent
 		if metadata.SetAbsSelfPath(base) != nil {
-			return nil
-		}
-		source = filepath.Clean(base + metadata.Main)
-		if filepath.Ext(source) != interfaces.DotFileNameExtension {
-			return nil
-		}
-		if file = g.read(source); file == nil {
 			return nil
 		}
 		childParent = &metadata
@@ -432,16 +515,31 @@ func (g *workspaceGraph) visit(input string, parent *interfaces.Metadata, depth 
 			childParent = parent
 		}
 	}
-	if file.importsUnknown {
+	if main.importsUnknown {
 		g.renameIncomplete = true
 	}
 
 	state := &workspaceProgram{source: source}
+	if q := g.definition; q != nil && q.source == source {
+		if imp := q.at(main.text); imp != nil {
+			q.hasMetadata = q.hasMetadata || isMetadata
+			if next := g.importInput(base, &metadata, imp); next != "" {
+				next = filepath.Clean(next)
+				if target, input := g.programSource(next, g.read(next)); input != nil {
+					candidate := workspaceImportTarget{source: target}
+					if !isMetadata {
+						candidate.plain = state
+					}
+					q.targets = append(q.targets, candidate)
+				}
+			}
+		}
+	}
 	g.states[key] = state
 	g.byFile[source] = append(g.byFile[source], state)
 	g.active[name] = true
 	defer delete(g.active, name)
-	for _, imp := range file.imports {
+	for _, imp := range main.imports {
 		if g.ctx.Err() != nil {
 			break
 		}
@@ -457,9 +555,45 @@ func (g *workspaceGraph) visit(input string, parent *interfaces.Metadata, depth 
 func (g *workspaceGraph) importInput(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData) string {
 	name, err := g.imports.Resolve(base, metadata, imp, func(candidate string) bool {
 		return g.read(candidate) != nil || g.blocked[candidate]
-	})
+	}, g.discoverCheckoutMetadata)
 	if err != nil {
 		return ""
 	}
 	return name
+}
+
+func (g *workspaceGraph) discoverCheckoutMetadata(metadata, workspace string) string {
+	dir := filepath.Dir(metadata)
+	if g.checkoutInputs == nil {
+		g.checkoutInputs = make(map[string]struct{})
+	}
+	g.checkoutInputs[dir] = struct{}{}
+	g.checkoutInputs[metadata] = struct{}{}
+	g.checkoutInputs[filepath.Join(checkoutStateDirectory(dir), checkoutStateFile)] = struct{}{}
+
+	info, err := g.stat(dir)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return ""
+	}
+	physical := managedCheckoutMetadata(dir, workspace)
+	if physical == "" {
+		return ""
+	}
+	if file := g.read(physical); file != nil && file.metadata != nil {
+		m := file.metadata
+		if !filepath.IsLocal(m.Main) || (m.Path != "" && !filepath.IsLocal(m.Path)) ||
+			(m.Files != "" && !filepath.IsLocal(m.Files)) {
+			return ""
+		}
+	}
+	if g.imports.CheckoutMetadata == nil {
+		g.imports.CheckoutMetadata = make(map[string]string)
+	}
+	g.imports.CheckoutMetadata[metadata] = physical
+	// A failed read of the selected file must not fall through to a
+	// different dependency or present a Download Module action.
+	if g.read(physical) == nil {
+		g.blocked[physical] = true
+	}
+	return physical
 }

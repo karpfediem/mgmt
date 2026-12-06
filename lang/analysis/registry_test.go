@@ -43,9 +43,9 @@ func TestNativeRegistryBindingProvenance(t *testing.T) {
 import "example" as native
 import "example/nested" as nested
 import "os"
-import "project/fmt" as project
+import "https://project.test/fmt" as project
 class wrapper {
-	import "project/other" as format
+	import "https://project.test/other" as format
 	print format.printf("shadow") {}
 }
 include wrapper
@@ -63,15 +63,15 @@ panic("message")
 panic(false, "debug")
 `
 	const root, modules = "/snapshot", "/modules"
-	const external = modules + "/project/fmt/main.mcl"
-	const other = modules + "/project/other/main.mcl"
+	const externalDir, otherDir = modules + "/project.test/fmt/", modules + "/project.test/other/"
+	const external, other = externalDir + "main.mcl", otherDir + "main.mcl"
 	const definition = "func printf($text str) str { $text }\n"
 	compiler := analysis.NewWorkspaceSnapshotWithImports(root, map[string]string{
-		entry:                                  text,
-		external:                               definition,
-		other:                                  definition,
-		modules + "/project/fmt/metadata.yaml":   "main: main.mcl\n",
-		modules + "/project/other/metadata.yaml": "main: main.mcl\n",
+		entry:                         text,
+		external:                      definition,
+		other:                         definition,
+		externalDir + "metadata.yaml": "main: main.mcl\n",
+		otherDir + "metadata.yaml":    "main: main.mcl\n",
 	}, nil, analysis.WorkspaceImports{WorkspaceRoots: []string{root}, ModulePath: modules})
 	result, err := compiler.Bindings(context.Background(), entry)
 	if err != nil {
@@ -110,8 +110,8 @@ panic(false, "debug")
 		{`import "fmt"`, "fmt"},
 		{`import "example"`, "example"},
 		{`import "example/nested"`, "example/nested"},
-		{`import "project/fmt"`, ""},
-		{`import "project/other"`, ""},
+		{`import "https://project.test/fmt"`, ""},
+		{`import "https://project.test/other"`, ""},
 	} {
 		at := strings.Index(text, tc.written)
 		if got, ok := result.SystemImportAt(entry, at); got != tc.module || ok != (tc.module != "") {

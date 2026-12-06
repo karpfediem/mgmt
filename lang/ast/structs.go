@@ -5040,14 +5040,13 @@ func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.
 		return embeddedScope, nil
 	}
 
-	var systemErr error
-	if info.IsSystem { // a real system module takes precedence over editor paths
+	if info.IsSystem {
 		systemScope, err := obj.importSystemScope(info.Name, importedAt)
-		if err == nil {
-			native = true
-			return systemScope, nil
+		if err != nil {
+			return nil, errwrap.Wrapf(err, "system import of `%s` failed", info.Name)
 		}
-		systemErr = err
+		native = true
+		return systemScope, nil
 	}
 
 	if resolve := obj.data.ResolveImport; resolve != nil {
@@ -5070,10 +5069,6 @@ func (obj *StmtProg) importScope(info *interfaces.ImportData, scope *interfaces.
 			}
 			return imported, nil
 		}
-	}
-
-	if info.IsSystem {
-		return nil, errwrap.Wrapf(systemErr, "system import of `%s` failed", info.Name)
 	}
 
 	nextVertex, err := obj.nextVertex(info) // everyone below us uses this!

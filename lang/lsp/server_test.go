@@ -538,7 +538,7 @@ func TestServeWatchSavedDependencies(t *testing.T) {
 				for _, watcher := range params.Registrations[0].RegisterOptions.Watchers {
 					patterns = append(patterns, watcher.GlobPattern)
 				}
-				if !slices.Equal(patterns, []string{"**/*.mcl", "**/metadata.yaml"}) {
+				if !slices.Equal(patterns, []string{"**/*.mcl", "**/metadata.yaml", "**/.mcl-local-checkout-*/state.json"}) {
 					t.Fatalf("expected compiler input globs, got %v", patterns)
 				}
 				send(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":null}`, request.ID))
@@ -685,7 +685,7 @@ func checkExternalWatchRegistration(t *testing.T, reply testReply, root string) 
 		t.Fatalf("expected one external watcher registration, got %+v (%s)", reply, reply.Params)
 	}
 	reg := params.Registrations[0]
-	if reg.ID == "" || reg.Method != "workspace/didChangeWatchedFiles" || len(reg.RegisterOptions.Watchers) != 2 {
+	if reg.ID == "" || reg.Method != "workspace/didChangeWatchedFiles" || len(reg.RegisterOptions.Watchers) != 3 {
 		t.Fatalf("unexpected external watcher registration: %s", reply.Params)
 	}
 	wantURI := workspaceTestURI(root)
@@ -698,7 +698,7 @@ func checkExternalWatchRegistration(t *testing.T, reply testReply, root string) 
 		patterns = append(patterns, glob.Pattern)
 	}
 	slices.Sort(patterns)
-	if !slices.Equal(patterns, []string{"**/*.mcl", "**/metadata.yaml"}) {
+	if !slices.Equal(patterns, []string{"**/*.mcl", "**/.mcl-local-checkout-*/state.json", "**/metadata.yaml"}) {
 		t.Fatalf("expected relative compiler input globs, got %v", patterns)
 	}
 }

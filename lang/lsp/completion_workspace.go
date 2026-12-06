@@ -79,7 +79,7 @@ func (w *completionWorkspace) importScope(imp *interfaces.ImportData, classDocs 
 	}
 	// Native modules can be completed in untitled documents and never touch
 	// the filesystem, even if a workspace is open.
-	if imp.IsSystem && (w.entry == "" || nativeCatalog().modules[imp.Name] != nil || !strings.ContainsRune(imp.Name, '/')) {
+	if imp.IsSystem {
 		return analyze(analysis.NewWorkspaceSnapshot("/", nil, nil), untitled, "")
 	}
 	if !w.open() {

@@ -160,11 +160,11 @@ func TestServeNativeDocumentationImportOrigin(t *testing.T) {
 	reply := serveReferenceSessionWithParams(t, params, openReferenceDocument(main, 1, text), referenceQuery("doc", "hover", main, cursor.Line, cursor.Character))["doc"]
 	checkDocumentationHover(t, text, reply, "markdown", "net/http", "Stdlib module", "response")
 
-	text, cursor = completionTestCursor(t, `import "project/h^ttp" as web`)
+	text, cursor = completionTestCursor(t, `import "project/h^ttp/" as web`)
 	reply = serveReferenceSessionWithParams(t, params, openReferenceDocument(main, 1, text), referenceQuery("doc", "hover", main, cursor.Line, cursor.Character))["doc"]
 	checkReferenceNull(t, reply)
 
-	text, cursor = completionTestCursor(t, "import \"project/http\" as web\n$value = web.res^")
+	text, cursor = completionTestCursor(t, "import \"project/http/\" as web\n$value = web.res^")
 	reply = serveReferenceSessionWithParams(t, params, openReferenceDocument(main, 1, text), completionQuery("doc", main, cursor))["doc"]
 	item := needCompletionItem(t, completionTestItems(t, reply), "response", completionFunction)
 	if item.Documentation != nil {

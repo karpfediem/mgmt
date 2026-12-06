@@ -96,32 +96,6 @@ var coreDocumentationAssets = sync.OnceValue(func() []string {
 	return assets
 })
 
-// Discovery also needs the compiler's native import inventory. It must not
-// load source prose or parse embedded module bodies just to check an import.
-var completionSystemModules = sync.OnceValue(func() map[string]bool {
-	modules := make(map[string]bool)
-	add := func(registryName string) {
-		if name, _, qualified := strings.Cut(registryName, interfaces.ModuleSep); qualified {
-			modules[name] = true
-		}
-	}
-	for name := range funcs.Map() {
-		add(name)
-	}
-	for name := range vars.Map() {
-		add(name)
-	}
-	for _, asset := range coreDocumentationAssets() {
-		if name := path.Dir(asset); name != "." {
-			modules[name] = true
-		}
-	}
-	for name := range embedded.ModuleNames {
-		modules[name] = true
-	}
-	return modules
-})
-
 // Decode prose and trusted source anchors only after an editor requests docs.
 // Compiler registrations, not the build asset, define the live inventory.
 var nativeCatalog = sync.OnceValue(func() *docCatalog {

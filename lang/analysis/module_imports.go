@@ -33,7 +33,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/url"
 	"path/filepath"
 	"strings"
 
@@ -50,6 +49,9 @@ type WorkspaceImports struct {
 	WorkspaceRoots []string
 	ModulePath     string
 	OverlayRoots   []string // editor buffers only; never disk authorities
+	// CheckoutMetadata maps a staged metadata path to its checked physical
+	// path. Discovery fills it before compiling an immutable snapshot.
+	CheckoutMetadata map[string]string
 }
 
 // Boundary returns the most specific applicable local import boundary.
@@ -66,6 +68,17 @@ func (p WorkspaceImports) diskBoundary(base string) string {
 	if containsDirectory(p.ModulePath, base) {
 		best = p.ModulePath
 	}
+	for _, root := range p.WorkspaceRoots {
+		if len(root) > len(best) && containsDirectory(root, base) {
+			best = root
+		}
+	}
+	return best
+}
+
+func (p WorkspaceImports) checkoutWorkspace(base string) string {
+	var best string
+	base = filepath.Clean(base)
 	for _, root := range p.WorkspaceRoots {
 		if len(root) > len(best) && containsDirectory(root, base) {
 			best = root
@@ -134,110 +147,105 @@ func (p WorkspaceImports) modulePath(base string) string {
 	return ""
 }
 
-// Resolve selects an import with the native metadata search order followed by
-// the selected module directory. exists must also report blocked files
-// as present; an unreadable higher-priority module must not select another.
-func (p WorkspaceImports) Resolve(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData, exists func(string) bool) (string, error) {
-	if imp.IsLocal {
-		return p.resolveLocal(base, metadata, imp, exists)
+// Resolve selects the source input for a workspace import. System modules
+// have no workspace input. exists must also report blocked files as present.
+// discoverCheckout, if supplied, checks the exact stage candidate on disk.
+func (p WorkspaceImports) Resolve(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData, exists func(string) bool, discoverCheckout func(string, string) string) (string, error) {
+	if imp.IsSystem {
+		return "", nil
 	}
-	name, _, err := p.resolveRemote(base, metadata, imp, exists)
+	if imp.IsLocal {
+		target, err := p.localPath(base, metadata, imp)
+		if err != nil || imp.IsFile {
+			return target, err
+		}
+		for _, child := range []string{interfaces.MetadataFilename, interfaces.MainFilename} {
+			if candidate := target + child; exists(candidate) {
+				return candidate, nil
+			}
+		}
+		return "", nil
+	}
+	name, _, err := p.resolveRemote(base, metadata, imp, exists, discoverCheckout)
 	return name, err
 }
 
-// resolveRemote also returns the missing stage candidate if all searched
-// metadata paths were absent. Keep the usual first-candidate fallback for
-// callers that only need the resolved filename.
-func (p WorkspaceImports) resolveRemote(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData, exists func(string) bool) (filename, missingStage string, err error) {
+// resolveRemote mirrors the compiler's metadata search and fallback. Report
+// the missing stage candidate separately for the download diagnostic.
+func (p WorkspaceImports) resolveRemote(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData, exists func(string) bool, discoverCheckout func(string, string) string) (filename, missingStage string, err error) {
 	stage := p.modulePath(base)
+	if stage != "" && !strings.HasSuffix(stage, string(filepath.Separator)) {
+		stage += string(filepath.Separator)
+	}
 	if !filepath.IsLocal(imp.Path) {
 		return "", "", fmt.Errorf("module import %q escapes its module root", imp.Name)
 	}
-	paths, err := interfaces.FindModuleSearchPathList(metadata, base, stage)
+	fallback, err := interfaces.FindModulesPath(metadata, base, stage)
+	if err != nil {
+		return "", "", err
+	}
+	paths, err := interfaces.FindModulesPathList(metadata, base, stage)
 	if err != nil {
 		return "", "", err
 	}
 	name := filepath.Join(imp.Path, interfaces.MetadataFilename)
-	var fallback string
-	for _, dir := range paths {
-		// Metadata may specify an overlay-only directory whose descendant
-		// happens to be a disk workspace. Check the full candidate too.
-		if !p.AllowsRelative(dir, name) {
-			continue
+	candidate := func(dir string) string {
+		// Metadata in an overlay-only directory must not implicitly
+		// authorize a descendant disk workspace.
+		if dir == "" || !p.AllowsRelative(dir, name) {
+			return ""
 		}
-		candidate := filepath.Join(dir, name)
-		if exists(candidate) {
-			return candidate, "", nil
-		}
-		if fallback == "" {
-			fallback = candidate
-		}
-		if dir == stage {
-			missingStage = candidate
-		}
-	}
-	if fallback == "" {
-		return "", "", fmt.Errorf("module import %q escapes its workspace or module root", imp.Name)
-	}
-	return fallback, missingStage, nil
-}
-
-func (p WorkspaceImports) resolveLocal(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData, exists func(string) bool) (string, error) {
-	name := imp.Path
-	if imp.IsSystem {
-		// Directory-shaped editor imports also support the short form
-		// "namespace/module". Plain names remain native system modules.
-		if !strings.ContainsRune(imp.Name, '/') {
-			return "", nil
-		}
-		parsed, err := url.Parse(imp.Name)
-		if err != nil {
-			return "", err
-		}
-		name = parsed.Path
-	}
-	dir := filepath.Dir(filepath.Join(base, metadata.Main))
-	local := p.AllowsRelative(dir, name)
-	probe := func(root string) string {
-		target := filepath.Join(root, name)
-		if !imp.IsFile {
-			for _, child := range []string{interfaces.MetadataFilename, interfaces.MainFilename} {
-				if candidate := filepath.Join(target, child); exists(candidate) {
-					return candidate
+		path := filepath.Join(dir, name)
+		if stage != "" && filepath.Clean(dir) == filepath.Clean(stage) {
+			workspaceBase := base
+			if metadata != nil && metadata.Main != "" {
+				workspaceBase = filepath.Dir(filepath.Join(base, metadata.Main))
+			}
+			if root := p.checkoutWorkspace(workspaceBase); root != "" {
+				physical := p.CheckoutMetadata[path]
+				if physical == "" && discoverCheckout != nil {
+					physical = discoverCheckout(path, root)
+				}
+				if physical != "" && containsDirectory(root, physical) {
+					return physical
 				}
 			}
-			if !imp.IsSystem {
-				return ""
-			}
-			target += interfaces.DotFileNameExtension
+		}
+		return path
+	}
+	var checkedFallback bool
+	for _, dir := range paths {
+		target := candidate(dir)
+		if target == "" {
+			continue
 		}
 		if exists(target) {
-			return target
+			return target, "", nil
 		}
-		return ""
-	}
-	if local {
-		if target := probe(dir); target != "" {
-			return target, nil
+		checkedFallback = checkedFallback || dir == fallback
+		if dir == stage {
+			missingStage = target
 		}
 	}
-	// Only the editor's namespace/module shorthand consults the module path.
-	// Native local files and directories are always relative to their importer.
-	if imp.IsSystem && filepath.IsLocal(name) && !strings.ContainsRune(name, 0) {
-		if root := p.modulePath(dir); root != "" && root != dir {
-			if target := probe(root); target != "" {
-				return target, nil
-			}
-		}
+	filename = candidate(fallback)
+	if filename == "" {
+		return "", "", fmt.Errorf("module import %q escapes its workspace or module root", imp.Name)
 	}
-	if !local {
+	// A bare source can terminate the search list before the original
+	// fallback is checked. An existing fallback is not a missing module.
+	if !checkedFallback && exists(filename) {
+		return filename, "", nil
+	}
+	return filename, missingStage, nil
+}
+
+func (p WorkspaceImports) localPath(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData) (string, error) {
+	dir := filepath.Dir(filepath.Join(base, metadata.Main))
+	if !p.AllowsRelative(dir, imp.Path) {
 		return "", fmt.Errorf("local import %q escapes its workspace or module root", imp.Name)
 	}
-	if imp.IsSystem {
-		return "", nil // allow the compiler's native system lookup
-	}
-	target := filepath.Join(dir, name)
-	if !imp.IsFile {
+	target := filepath.Join(dir, imp.Path)
+	if !imp.IsFile && !strings.HasSuffix(target, string(filepath.Separator)) {
 		target += string(filepath.Separator)
 	}
 	return target, nil
@@ -260,17 +268,14 @@ func (p *WorkspaceImports) resolver(fsys engine.Fs) func(string, *interfaces.Met
 	}
 	return func(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData) (string, error) {
 		if imp.IsLocal {
-			return p.resolveLocal(base, metadata, imp, func(name string) bool {
-				_, err := fsys.Stat(name)
-				return err == nil
-			})
+			return p.localPath(base, metadata, imp)
 		}
 		allAbsent := true
 		name, missing, err := p.resolveRemote(base, metadata, imp, func(name string) bool {
 			_, err := fsys.Stat(name)
 			allAbsent = allAbsent && errors.Is(err, fs.ErrNotExist)
 			return err == nil
-		})
+		}, nil)
 		if err == nil && missing != "" && allAbsent {
 			return "", &MissingRemoteModuleError{Import: imp.Name, MetadataPath: missing}
 		}

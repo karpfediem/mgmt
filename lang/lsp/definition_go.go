@@ -37,8 +37,12 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/purpleidea/mgmt/lang/embedded"
+	"github.com/purpleidea/mgmt/lang/interfaces"
 
 	"golang.org/x/sys/unix"
 )
@@ -57,8 +61,8 @@ func goDefinitionRoot() string {
 	return root
 }
 
-// goCatalogDefinition tries only paths indexed by the selected declaration.
-// All positions are from the same file bytes as the catalogue's fingerprints.
+// goCatalogDefinition looks up registered import entries and catalogued Go
+// declarations in the explicit checkout, using the corresponding source bytes.
 func goCatalogDefinition(ctx context.Context, rootPath string, target docTarget) any {
 	if ctx.Err() != nil || rootPath == "" || target.kind == docRelationship || (target.Field == nil && target.Resource == nil && target.Symbol == nil && target.Module == nil) {
 		return nil
@@ -70,6 +74,8 @@ func goCatalogDefinition(ctx context.Context, rootPath string, target docTarget)
 	defer root.Close()
 
 	switch {
+	case target.kind == docEmbeddedImport:
+		return embeddedImportLocation(root, target.Module.ImportPath)
 	case target.Field != nil:
 		return goCatalogLocation(root, target.Field.SourceFile, target.Field.SourceLine)
 	case target.Resource != nil:
@@ -95,6 +101,43 @@ func goCatalogDefinition(ctx context.Context, rootPath string, target docTarget)
 	return nil
 }
 
+// The registered filesystem, rather than the checkout, determines which file
+// is the entry. Require matching metadata and main bytes before linking.
+func embeddedImportLocation(root *os.Root, name string) any {
+	module, err := embedded.Lookup(name)
+	if err != nil {
+		return nil
+	}
+	metadata, err := module.ReadFile("/" + interfaces.MetadataFilename)
+	if err != nil {
+		return nil
+	}
+	dir := "lang/core/" + name + "/"
+	relative, err := filepath.Localize(dir + interfaces.MetadataFilename)
+	if err != nil {
+		return nil
+	}
+	if data := readCheckoutSource(root, relative); data == nil || !bytes.Equal(data, metadata) {
+		return nil
+	}
+	meta, err := interfaces.ParseMetadata(bytes.NewReader(metadata))
+	if err != nil || path.Ext(meta.Main) != interfaces.DotFileNameExtension {
+		return nil
+	}
+	relative, err = filepath.Localize(dir + meta.Main)
+	if err != nil {
+		return nil
+	}
+	entry, err := module.ReadFile("/" + meta.Main)
+	if err != nil {
+		return nil
+	}
+	if data := readCheckoutSource(root, relative); data == nil || !bytes.Equal(data, entry) {
+		return nil
+	}
+	return location{URI: checkoutSourceURI(root, relative)}
+}
+
 func goCatalogLocation(root *os.Root, sourceFile string, sourceLine int) any {
 	want := nativeCatalog().Hashes[sourceFile]
 	if sourceLine < 1 || len(want) != sha256.Size*2 {
@@ -104,23 +147,8 @@ func goCatalogLocation(root *os.Root, sourceFile string, sourceLine int) any {
 	if err != nil {
 		return nil
 	}
-	info, err := root.Lstat(relative)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > workspaceMaxSourceSize {
-		return nil
-	}
-	// Even a file substituted after Lstat must stay inside the explicit
-	// root, not be a symlink, and not block on a FIFO.
-	f, err := root.OpenFile(relative, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	actual, err := f.Stat()
-	if err != nil || !actual.Mode().IsRegular() || !os.SameFile(info, actual) {
-		return nil
-	}
-	data, err := io.ReadAll(io.LimitReader(f, workspaceMaxSourceSize+1))
-	if err != nil || len(data) > workspaceMaxSourceSize {
+	data := readCheckoutSource(root, relative)
+	if data == nil {
 		return nil
 	}
 	digest := sha256.Sum256(data)
@@ -143,6 +171,33 @@ func goCatalogLocation(root *os.Root, sourceFile string, sourceLine int) any {
 	}
 	start := position{Line: sourceLine - 1}
 	end := advancePosition(string(line), 0, len(line), start)
-	uri := (&url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(root.Name(), relative))}).String()
+	uri := checkoutSourceURI(root, relative)
 	return location{URI: uri, Range: sourceRange{Start: start, End: end}}
+}
+
+func readCheckoutSource(root *os.Root, relative string) []byte {
+	info, err := root.Lstat(relative)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > workspaceMaxSourceSize {
+		return nil
+	}
+	// Even a file substituted after Lstat must stay inside the explicit
+	// root, not be a symlink, and not block on a FIFO.
+	f, err := root.OpenFile(relative, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	actual, err := f.Stat()
+	if err != nil || !actual.Mode().IsRegular() || !os.SameFile(info, actual) {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, workspaceMaxSourceSize+1))
+	if err != nil || len(data) > workspaceMaxSourceSize {
+		return nil
+	}
+	return data
+}
+
+func checkoutSourceURI(root *os.Root, relative string) string {
+	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(root.Name(), relative))}).String()
 }

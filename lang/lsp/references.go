@@ -217,11 +217,18 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 		defer imports.close()
 		documents.importClass = imports.importClass
 	}
+	var importQuery *workspaceImportQuery
+	if method == "textDocument/definition" {
+		importQuery = &workspaceImportQuery{source: filename, position: pos}
+	}
 	if len(s.roots) != 0 || s.modulePath != "" {
-		workspace := s.workspaceCandidates(ctx, snapshot, filename)
+		workspace := s.workspace.discover(ctx, s.roots, s.modulePath, snapshot.files, snapshot.ambiguous, filename, s.sharedModuleSource(filename), importQuery)
 		if workspace != nil {
 			if workspace.incomplete {
 				return nil, &responseError{Code: codeRequestFailed, Message: "Workspace analysis limit exceeded"}
+			}
+			if importQuery != nil && importQuery.selected != nil {
+				return importQuery.location(workspace, snapshot), nil
 			}
 			if isHover && !open {
 				if text, found := workspace.sources[filename]; found {
@@ -237,13 +244,17 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 	if snapshot.uris[filename] != uri {
 		return nil, nil
 	}
-	if s.modulePath != "" {
+	if s.modulePath != "" || importQuery != nil && importQuery.at(doc.text) != nil {
 		if g := s.forwardWorkspace(ctx, filename); g != nil {
 			defer g.close()
+			g.definition = importQuery
 			g.addEntry(g.metadataEntry(filename))
 			view := g.discovery(filename)
 			if view.incomplete {
 				return nil, &responseError{Code: codeRequestFailed, Message: "Workspace analysis limit exceeded"}
+			}
+			if importQuery != nil && importQuery.selected != nil {
+				return importQuery.location(view, snapshot), nil
 			}
 			return s.workspaceReference(ctx, snapshot, view, method, filename, pos, includeDeclaration, documents)
 		}
