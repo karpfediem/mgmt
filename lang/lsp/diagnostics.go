@@ -56,11 +56,19 @@ type sourceRange struct {
 	End   position `json:"end"`
 }
 
+const missingRemoteModuleCode = "mcl.missingRemoteModule"
+
+type diagnosticData struct {
+	Import string `json:"import"`
+}
+
 type diagnostic struct {
 	Range              sourceRange                    `json:"range"`
 	Severity           int                            `json:"severity"`
 	Source             string                         `json:"source"`
 	Message            string                         `json:"message"`
+	Code               string                         `json:"code,omitempty"`
+	Data               diagnosticData                 `json:"data,omitzero"`
 	RelatedInformation []diagnosticRelatedInformation `json:"relatedInformation,omitempty"`
 }
 
@@ -285,16 +293,25 @@ func (s *server) compileDiagnostics(ctx context.Context, filename string, progra
 		}
 	}
 	for _, d := range diagnostics {
-		check.addCompilerDiagnostic(g.sources, overlays, d, s.diagnosticRelated)
+		check.addCompilerDiagnostic(g, overlays, d, s.diagnosticRelated)
 	}
 	return check
 }
 
-func (c *diagnosticCheck) addCompilerDiagnostic(sources map[string]string, overlays *referenceSnapshot, d analysis.Diagnostic, withRelated bool) {
+func (c *diagnosticCheck) addCompilerDiagnostic(g *workspaceGraph, overlays *referenceSnapshot, d analysis.Diagnostic, withRelated bool) {
+	sources := g.sources
 	primary, hasPrimary := diagnosticRange(sources, d.Span)
 	diag := diagnostic{Range: primary, Severity: 1, Source: "mgmt", Message: d.Message}
 	if d.Warning {
 		diag.Severity = 2
+	}
+	if missing := d.MissingRemoteModule; missing != nil {
+		// A snapshot can omit files it never inspected. Only offer the
+		// download for metadata checked and found absent by guarded discovery.
+		if file, probed := g.parsed[missing.MetadataPath]; probed && file == nil && !g.blocked[missing.MetadataPath] {
+			diag.Code = missingRemoteModuleCode
+			diag.Data.Import = missing.Import
+		}
 	}
 	if withRelated {
 		for _, span := range d.Related {
@@ -376,6 +393,12 @@ func compareDiagnostics(a, b diagnostic) int {
 	if c := cmp.Compare(a.Severity, b.Severity); c != 0 {
 		return c
 	}
+	if c := cmp.Compare(a.Code, b.Code); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.Data.Import, b.Data.Import); c != 0 {
+		return c
+	}
 	return slices.CompareFunc(a.RelatedInformation, b.RelatedInformation, func(a, b diagnosticRelatedInformation) int {
 		if c := cmp.Compare(a.Location.URI, b.Location.URI); c != 0 {
 			return c
@@ -389,6 +412,7 @@ func compareDiagnostics(a, b diagnostic) int {
 
 func sameDiagnostic(a, b diagnostic) bool {
 	return a.Range == b.Range && a.Severity == b.Severity && a.Source == b.Source && a.Message == b.Message &&
+		a.Code == b.Code && a.Data == b.Data &&
 		slices.Equal(a.RelatedInformation, b.RelatedInformation)
 }
 

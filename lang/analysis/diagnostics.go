@@ -48,11 +48,12 @@ import (
 // are the import sites leading to Span, ordered from the entry towards the
 // failing input. Related contains any other source locations explaining it.
 type Diagnostic struct {
-	Span        Span
-	Message     string
-	Warning     bool
-	ImportSpans []Span
-	Related     []Span
+	Span                Span
+	Message             string
+	Warning             bool
+	ImportSpans         []Span
+	Related             []Span
+	MissingRemoteModule *MissingRemoteModuleError // only at the actual failing import
 }
 
 // Diagnostics checks an entry and its imports in the snapshot without
@@ -96,6 +97,7 @@ func compilerDiagnostic(entry string, fs engine.Fs, sources map[string]*source, 
 	// The frontend annotates failures as they propagate. Prefer the innermost
 	// usable location; an outer location may only be the importer or statement.
 	var innermost *interfaces.SourceError
+	var exactPrimary bool
 	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
 		located, ok := cause.(*interfaces.SourceError)
 		if !ok {
@@ -105,6 +107,7 @@ func compilerDiagnostic(entry string, fs engine.Fs, sources map[string]*source, 
 			if span, ok := compilerSpan(fs, sources, area); ok {
 				diagnostic.Span = span
 				innermost = located
+				exactPrimary = area == located.Locations[0]
 				break
 			}
 		}
@@ -114,6 +117,11 @@ func compilerDiagnostic(entry string, fs engine.Fs, sources map[string]*source, 
 		return diagnostic
 	}
 	diagnostic.Message = innermost.Err.Error()
+	if exactPrimary {
+		// The resolver error is attached directly to the import that failed,
+		// not to the outer imports that wrap it as the failure propagates.
+		diagnostic.MissingRemoteModule, _ = innermost.Err.(*MissingRemoteModuleError)
+	}
 	for area := innermost.Locations[0].SourceFile().ImportedAt; area != nil; area = area.SourceFile().ImportedAt {
 		if span, ok := compilerSpan(fs, sources, area); ok && span != diagnostic.Span {
 			diagnostic.ImportSpans = append(diagnostic.ImportSpans, span)

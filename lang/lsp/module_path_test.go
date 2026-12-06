@@ -30,6 +30,7 @@
 package lsp
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -106,11 +107,115 @@ func TestServeStagedModuleDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":%q,"type":3}]}}`, workspaceTestURI(current)))
-	expectCompilerDiagnostic(t, receive(t), main, "1", "remote import of", "github.com/purpleidea/mgmt/modules/first")
+	reply := receive(t)
+	expectCompilerDiagnostic(t, reply, main, "1", "remote import of", "github.com/purpleidea/mgmt/modules/first")
+	checkMissingRemoteModuleMarker(t, reply, "git://github.com/purpleidea/mgmt/modules/first")
 
 	putDiscoveryInput(t, root, tree+"first/metadata.yaml", metadata)
 	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":%q,"type":1}]}}`, workspaceTestURI(current)))
 	expectCompilerDiagnosticsClear(t, receive(t), main, "1")
+}
+
+func TestServeStagedModuleMarkerUsesConfiguredRoot(t *testing.T) {
+	root, modules := t.TempDir(), filepath.Join(t.TempDir(), "not yet staged")
+	t.Setenv(mgmtModulePathEnv, modules)
+	const importName = "https://example.test/Mixed-Case?rev=HEAD#preview"
+	const module = "example.test/Mixed-Case/"
+	putDiscoveryInput(t, root, "modules/"+module+"metadata.yaml", "main: entry.mcl\n")
+	putDiscoveryInput(t, root, "modules/"+module+"entry.mcl", "$enabled = true\n")
+	uri := workspaceTestURI(filepath.Join(root, "app.mcl"))
+	send, receive := compilerDiagnosticSession(t, root)
+	send(t, openReferenceDocument(uri, 1, fmt.Sprintf("import %q as lib\nif $lib.enabled {}\n", importName)))
+	reply := receive(t)
+	expectCompilerDiagnostic(t, reply, uri, "1", "remote import of", importName)
+	checkMissingRemoteModuleMarker(t, reply, importName)
+	if _, err := os.Stat(modules); !os.IsNotExist(err) {
+		t.Fatalf("diagnostics modified the configured stage: %v", err)
+	}
+
+	putDiscoveryInput(t, modules, module+"entry.mcl", "$enabled = true\n")
+	metadata := putDiscoveryInput(t, modules, module+"metadata.yaml", "main: entry.mcl\n")
+	send(t, fmt.Sprintf(`{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":%q,"type":1}]}}`, workspaceTestURI(metadata)))
+	expectCompilerDiagnosticsClear(t, receive(t), uri, "1")
+}
+
+func TestServeStagedModuleMarkerOnlyOnActualImport(t *testing.T) {
+	t.Setenv(mgmtModulePathEnv, "")
+	root := t.TempDir()
+	const outer = "modules/example.test/outer/"
+	const inner = "https://example.test/inner"
+	const outerSource = "# actual importer\nimport \"" + inner + "\" as inner\n$enabled = $inner.enabled\n"
+	putDiscoveryInput(t, root, outer+"metadata.yaml", "main: entry.mcl\npath: deps/\n")
+	dependency := workspaceTestURI(putDiscoveryInput(t, root, outer+"entry.mcl", outerSource))
+	uri := workspaceTestURI(filepath.Join(root, "app.mcl"))
+	send, receive := compilerDiagnosticSession(t, root)
+	send(t, openReferenceDocument(uri, 1, "import \"https://example.test/outer\" as outer\nif $outer.enabled {}\n"))
+	reply := receive(t)
+	d := expectCompilerDiagnostic(t, reply, uri, "1", "remote import of", inner)
+	checkMissingRemoteModuleMarker(t, reply, "")
+	if related := compilerDiagnosticRelatedLocation(t, d); related.URI != dependency || related.Range.Start.Line != 1 {
+		t.Fatalf("expected the origin at the nested import, got %+v", related)
+	}
+
+	send(t, openReferenceDocument(dependency, 2, outerSource))
+	reply = receive(t)
+	d = expectCompilerDiagnostic(t, reply, dependency, "2", "remote import of", inner)
+	checkMissingRemoteModuleMarker(t, reply, inner)
+	if d.Range.Start.Line != 1 {
+		t.Fatalf("expected the marker on the nested import, got %+v", d)
+	}
+}
+
+func TestServeStagedModuleMarkerSkipsOtherFailures(t *testing.T) {
+	t.Setenv(mgmtModulePathEnv, "")
+	for _, tc := range []struct {
+		name, metadata, source, message string
+	}{
+		{"missing entrypoint", "main: entry.mcl\n", "", "can't read from file"},
+		{"bad metadata", "main: [\n", "", "could not parse metadata file"},
+		{"parse error", "main: entry.mcl\n", "$enabled = @\n", "unrecognized"},
+		{"type error", "main: entry.mcl\n", "$enabled = \"not a bool\"\n", "type error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			const module = "modules/example.test/lib/"
+			putDiscoveryInput(t, root, module+"metadata.yaml", tc.metadata)
+			if tc.source != "" {
+				putDiscoveryInput(t, root, module+"entry.mcl", tc.source)
+			}
+			uri := workspaceTestURI(filepath.Join(root, "app.mcl"))
+			send, receive := compilerDiagnosticSession(t, root)
+			send(t, openReferenceDocument(uri, 1, "import \"https://example.test/lib\" as lib\nif $lib.enabled {}\n"))
+			reply := receive(t)
+			expectCompilerDiagnostic(t, reply, uri, "1", tc.message)
+			checkMissingRemoteModuleMarker(t, reply, "")
+		})
+	}
+}
+
+func checkMissingRemoteModuleMarker(t *testing.T, reply testReply, importName string) {
+	t.Helper()
+	var params struct {
+		Diagnostics []struct {
+			Code json.RawMessage `json:"code"`
+			Data json.RawMessage `json:"data"`
+		} `json:"diagnostics"`
+	}
+	if err := json.Unmarshal(reply.Params, &params); err != nil || len(params.Diagnostics) != 1 {
+		t.Fatalf("expected one wire diagnostic, got %s: %v", reply.Params, err)
+	}
+	d := params.Diagnostics[0]
+	if importName == "" {
+		if d.Code != nil || d.Data != nil {
+			t.Fatalf("unexpected download marker: %s", reply.Params)
+		}
+		return
+	}
+	var data map[string]string
+	if err := json.Unmarshal(d.Data, &data); err != nil || string(d.Code) != `"mcl.missingRemoteModule"` ||
+		len(data) != 1 || data["import"] != importName {
+		t.Fatalf("expected download marker for %q, got %s", importName, reply.Params)
+	}
 }
 
 func TestServeStagedModuleDefaultsArePerWorkspace(t *testing.T) {
@@ -145,7 +250,9 @@ func TestServeStagedModuleSymlinkConfinement(t *testing.T) {
 	main := workspaceTestURI(filepath.Join(root, "app.mcl"))
 	send, receive := compilerDiagnosticSession(t, root)
 	send(t, openReferenceDocument(main, 1, "import \"https://example.invalid/component\" as component\nif $component.enabled {}\n"))
-	expectCompilerDiagnostic(t, receive(t), main, "1", "remote import of", "https://example.invalid/component")
+	reply := receive(t)
+	expectCompilerDiagnostic(t, reply, main, "1", "remote import of", "https://example.invalid/component")
+	checkMissingRemoteModuleMarker(t, reply, "")
 }
 
 func TestServeModulePathConfinement(t *testing.T) {

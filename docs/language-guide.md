@@ -96,7 +96,9 @@ directory is an explicit input, not permission to search the rest of the filesys
 If the workspace exceeds the analysis limits, the server reports an error
 rather than presenting an incomplete reference list.
 
-The server does not run code, fetch modules, or apply configuration.
+The server does not run code, fetch modules, or apply configuration. It marks
+missing remote dependencies so an editor can offer a separate, user-confirmed
+download; opening a file does not authorize network access.
 
 For CI, `mgmt lsp validate --format json --root-path /path/to/project file.mcl`
 prints editor diagnostics and exits nonzero when it reports any. Omit

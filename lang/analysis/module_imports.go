@@ -30,7 +30,9 @@
 package analysis
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -139,12 +141,21 @@ func (p WorkspaceImports) Resolve(base string, metadata *interfaces.Metadata, im
 	if imp.IsLocal {
 		return p.resolveLocal(base, metadata, imp, exists)
 	}
+	name, _, err := p.resolveRemote(base, metadata, imp, exists)
+	return name, err
+}
+
+// resolveRemote also returns the missing stage candidate if all searched
+// metadata paths were absent. Keep the usual first-candidate fallback for
+// callers that only need the resolved filename.
+func (p WorkspaceImports) resolveRemote(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData, exists func(string) bool) (filename, missingStage string, err error) {
+	stage := p.modulePath(base)
 	if !filepath.IsLocal(imp.Path) {
-		return "", fmt.Errorf("module import %q escapes its module root", imp.Name)
+		return "", "", fmt.Errorf("module import %q escapes its module root", imp.Name)
 	}
-	paths, err := interfaces.FindModuleSearchPathList(metadata, base, p.modulePath(base))
+	paths, err := interfaces.FindModuleSearchPathList(metadata, base, stage)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	name := filepath.Join(imp.Path, interfaces.MetadataFilename)
 	var fallback string
@@ -156,16 +167,19 @@ func (p WorkspaceImports) Resolve(base string, metadata *interfaces.Metadata, im
 		}
 		candidate := filepath.Join(dir, name)
 		if exists(candidate) {
-			return candidate, nil
+			return candidate, "", nil
 		}
 		if fallback == "" {
 			fallback = candidate
 		}
+		if dir == stage {
+			missingStage = candidate
+		}
 	}
 	if fallback == "" {
-		return "", fmt.Errorf("module import %q escapes its workspace or module root", imp.Name)
+		return "", "", fmt.Errorf("module import %q escapes its workspace or module root", imp.Name)
 	}
-	return fallback, nil
+	return fallback, missingStage, nil
 }
 
 func (p WorkspaceImports) resolveLocal(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData, exists func(string) bool) (string, error) {
@@ -229,14 +243,37 @@ func (p WorkspaceImports) resolveLocal(base string, metadata *interfaces.Metadat
 	return target, nil
 }
 
-func (p *WorkspaceImports) resolver(fs engine.Fs) func(string, *interfaces.Metadata, *interfaces.ImportData) (string, error) {
+// MissingRemoteModuleError identifies an import whose metadata is absent from
+// its workspace or configured module stage after exhausting the search path.
+type MissingRemoteModuleError struct {
+	Import       string
+	MetadataPath string
+}
+
+func (e *MissingRemoteModuleError) Error() string {
+	return fmt.Sprintf("remote import of `%s` failed: no metadata file at `%s`", e.Import, e.MetadataPath)
+}
+
+func (p *WorkspaceImports) resolver(fsys engine.Fs) func(string, *interfaces.Metadata, *interfaces.ImportData) (string, error) {
 	if p == nil {
 		return nil
 	}
 	return func(base string, metadata *interfaces.Metadata, imp *interfaces.ImportData) (string, error) {
-		return p.Resolve(base, metadata, imp, func(name string) bool {
-			_, err := fs.Stat(name)
+		if imp.IsLocal {
+			return p.resolveLocal(base, metadata, imp, func(name string) bool {
+				_, err := fsys.Stat(name)
+				return err == nil
+			})
+		}
+		allAbsent := true
+		name, missing, err := p.resolveRemote(base, metadata, imp, func(name string) bool {
+			_, err := fsys.Stat(name)
+			allAbsent = allAbsent && errors.Is(err, fs.ErrNotExist)
 			return err == nil
 		})
+		if err == nil && missing != "" && allAbsent {
+			return "", &MissingRemoteModuleError{Import: imp.Name, MetadataPath: missing}
+		}
+		return name, err
 	}
 }
