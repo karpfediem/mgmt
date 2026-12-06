@@ -146,7 +146,7 @@ func TestDiagnosticsImportedSnapshotLocations(t *testing.T) {
 func TestDiagnosticsIncludeStructRequirements(t *testing.T) {
 	const dep = "/snapshot/dep.mcl"
 	const lookup = "$st->second"
-	class := "class cell($st) {\n$second str = " + lookup + "\n}"
+	class := "class cell($st) {\n$first str = $st->first\n$second str = " + lookup + "\n}"
 	arg := `struct {first => "x"}`
 	for _, tc := range []struct {
 		name, main, dependency string
@@ -159,6 +159,7 @@ include cell(struct {first => "x", second => "y"})`, "", false},
 		{"optional", strings.Replace(class, lookup, lookup+` <|> "default"`, 1) + "\ninclude cell(" + arg + ")", "", false},
 		{"parenthesized required lookup", strings.Replace(class, lookup, `(`+lookup+`) <|> "default"`, 1) + "\ninclude cell(" + arg + ")", "", true},
 		{"shadowed", `class cell($st) {
+$first str = $st->first
 class inner($st) {
 $value str = $st->second
 }
@@ -192,6 +193,39 @@ include cell(` + arg + ")", "", false},
 				t.Fatalf("Diagnostics = %+v, want explanatory lookup %+v without an import anchor", got, want)
 			}
 		})
+	}
+}
+
+func TestDiagnosticsIncludeStructAdvisoriesOncePerSite(t *testing.T) {
+	const text = `class cell($st) {
+  $needed = $st->needed
+}
+class wrapper($name) {
+  include cell(struct {typo => "nested"})
+}
+include wrapper("one")
+include wrapper("two")
+include cell(struct {typo => "top-level"})
+`
+	const missing = "is missing 1 inferred struct field for `$st`: needed"
+	const unused = "supplies 1 unused struct field for `$st`: typo"
+	want := map[int]string{
+		strings.Index(text, `struct {typo => "nested"}`):    missing,
+		strings.Index(text, `typo => "nested"`):             unused,
+		strings.Index(text, `struct {typo => "top-level"}`): missing,
+		strings.Index(text, `typo => "top-level"`):          unused,
+	}
+	workspace := analysis.NewWorkspaceSnapshot("/snapshot", map[string]string{entry: text}, nil)
+	got := workspace.Diagnostics(t.Context(), entry)
+	if len(got) != len(want) {
+		t.Fatalf("Diagnostics = %+v, want one missing and unused advisory at each written include", got)
+	}
+	for _, diagnostic := range got {
+		message, ok := want[diagnostic.Span.Start]
+		if !ok || !diagnostic.Warning || diagnostic.Span.Path != entry || !strings.Contains(diagnostic.Message, message) {
+			t.Fatalf("unexpected include advisory: %+v", diagnostic)
+		}
+		delete(want, diagnostic.Span.Start)
 	}
 }
 

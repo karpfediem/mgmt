@@ -70,6 +70,84 @@ func TestServeCompilerDiagnostics(t *testing.T) {
 	}
 }
 
+func TestServeCompilerIncludeStructFields(t *testing.T) {
+	const service = `class service_file($path, $st) {
+  $exec = $st->exec
+  $user = ($st)->user <|> "etcd"
+  $compaction = $st->compaction <|> "periodic"
+  $retention = $st->retention <|> "10h"
+  $quota = $st->retention <|> "8589934592"
+`
+	const include = `include service_file("/etc/systemd/system/etcd.service", struct{
+  exec => "mgmt etcd",
+  user => "etcd",
+})
+`
+	const extra = `  usre => "etcd",
+`
+	const insert = "  user => \"etcd\",\n"
+	for _, tc := range []struct {
+		name, text string
+		severity   int
+		message    string
+		source     string
+	}{
+		{"present multiline fields and optional defaults", service + `  print $path { msg => $exec + $user + $compaction + $retention + $quota, }
+}
+` + include, 0, "", ""},
+		{"optional typo", service + "}\n" + strings.Replace(include, insert, extra, 1),
+			2, "supplies 1 unused struct field for `$st`: usre", strings.TrimSpace(extra)},
+		{"sorted extra fields", service + "}\n" + strings.Replace(include, insert, insert+"  zone => \"utc\",\n"+extra, 1),
+			2, "supplies 2 unused struct fields for `$st`: usre, zone", "struct{"},
+		{"required without default", service + "}\n" + strings.Replace(include, "  exec => \"mgmt etcd\",\n", "", 1),
+			2, "is missing 1 inferred struct field for `$st`: exec", "struct{"},
+		{"same field also read directly", service + "  $direct = $st->user\n}\n" + strings.Replace(include, insert, "", 1),
+			2, "is missing 1 inferred struct field for `$st`: user", "struct{"},
+		{"parenthesized lookup with runtime except", service + `  $wrapped = (($st)->timezone) <|> "local"
+}
+` + include, 2, "is missing 1 inferred struct field for `$st`: timezone", "struct{"},
+		{"demanded lookup inside runtime except", service + `  $wrapped = (($st)->timezone) <|> "local"
+  print $path { msg => $wrapped, }
+}
+` + include, 1, "field timezone was not found in struct", ""},
+		{"passed through to another class", `class downstream($config) {
+  $spelling = $config->usre
+}
+` + service + "  include downstream($st)\n}\n" + strings.Replace(include, insert, extra, 1), 0, "", ""},
+		{"passed through an alias", service + "  $alias = $st\n  $spelling = $alias->usre\n}\n" +
+			strings.Replace(include, insert, extra, 1), 0, "", ""},
+		{"nested class capture", service + "  class downstream() {\n    $spelling = $st->usre\n  }\n}\n" +
+			strings.Replace(include, insert, extra, 1), 0, "", ""},
+		{"nonliteral argument", service + "}\n" +
+			"$config = struct{exec => \"mgmt etcd\", usre => \"etcd\"}\n" +
+			"include service_file(\"/etc/systemd/system/etcd.service\", $config)\n", 0, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorkspaceFixture(t)
+			uri := workspaceTestURI(f.main)
+			send, receive := compilerDiagnosticSession(t, f.root)
+			send(t, openReferenceDocument(uri, 1, tc.text))
+			reply := receive(t)
+			if tc.severity == 0 {
+				expectCompilerDiagnosticsClear(t, reply, uri, "1")
+				return
+			}
+			d := expectDiagnosticSeverity(t, reply, uri, "1", tc.severity, tc.message)
+			if tc.source != "" {
+				lines := strings.Split(tc.text, "\n")
+				wantLine := 0
+				for !strings.Contains(lines[wantLine], tc.source) {
+					wantLine++
+				}
+				if d.Range.Start.Line != wantLine {
+					t.Fatalf("diagnostic should start on the line with %q, got %+v", tc.source, d)
+				}
+				compilerDiagnosticRelatedLocation(t, d)
+			}
+		})
+	}
+}
+
 func TestServeCompilerDiagnosticsRejectsIllegalModuleStatement(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	// A resource is legal MCL at the program entry, but not at module scope.

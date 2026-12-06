@@ -35,6 +35,13 @@ It does not start the reactive engine or apply resources. A warning does
 not make the program fail static validation; a clean buffer does not
 guarantee that the program will succeed at runtime.
 
+For struct arguments to `include`, `$st->exec` requires `exec`, but
+`$st->user <|> "etcd"` lets the caller omit `user`. Supplying `user` is
+also valid: the class reads it instead of the default. A separate warning
+identifies fields supplied in a struct literal that the class never reads.
+If the class passes the whole struct on, the server does not guess which
+fields the recipient uses.
+
 Go to Definition and Find All References use the compiler's bindings for
 variables, named MCL functions, and classes. For example, `build()` refers to
 a function, `$build()` calls a value stored in a variable, and `include build` refers to

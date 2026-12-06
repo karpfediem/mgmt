@@ -39,7 +39,10 @@ import (
 	"github.com/purpleidea/mgmt/lang/types"
 )
 
-type docContractField struct{ name, typ string }
+type docContractField struct {
+	name, typ string
+	optional  bool
+}
 
 type docClassParam struct {
 	arg    *interfaces.Arg
@@ -260,12 +263,12 @@ func (f *docFile) classContract(class *ast.StmtClass) []docClassParam {
 		indexes[arg] = i
 		if arg.Type != nil && arg.Type.Kind == types.KindStruct {
 			for _, field := range arg.Type.Ord {
-				params[i].fields = append(params[i].fields, docContractField{field, arg.Type.Map[field].String()})
+				params[i].fields = append(params[i].fields, docContractField{name: field, typ: arg.Type.Map[field].String()})
 			}
 		}
 	}
 	add := func(expr interfaces.Expr, typ *types.Type) {
-		variable, name := docProjection(expr)
+		variable, name, optional := docProjection(expr)
 		if variable == nil || strings.Contains(variable.Name, interfaces.ModuleSep) {
 			return
 		}
@@ -277,13 +280,14 @@ func (f *docFile) classContract(class *ast.StmtClass) []docClassParam {
 		for i := range param.fields {
 			field := &param.fields[i]
 			if field.name == name {
+				field.optional = field.optional && optional
 				if field.typ == "" && typ != nil {
 					field.typ = typ.String()
 				}
 				return
 			}
 		}
-		param.fields = append(param.fields, docContractField{name, completionType(typ, "")})
+		param.fields = append(param.fields, docContractField{name: name, typ: completionType(typ, ""), optional: optional})
 	}
 	_ = class.Body.Apply(func(node interfaces.Node) error {
 		switch node := node.(type) {
@@ -301,7 +305,8 @@ func (f *docFile) classContract(class *ast.StmtClass) []docClassParam {
 	return params
 }
 
-func docProjection(expr interfaces.Expr) (*ast.ExprVar, string) {
+func docProjection(expr interfaces.Expr) (*ast.ExprVar, string, bool) {
+	expr = unwrapDocProjection(expr)
 	switch expr := expr.(type) {
 	case *ast.ExprExcept:
 		return docProjection(expr.Expr)
@@ -310,22 +315,33 @@ func docProjection(expr interfaces.Expr) (*ast.ExprVar, string) {
 			break
 		}
 		if expr.Name == funcs.StructLookupFuncName || expr.Name == funcs.StructLookupOptionalFuncName {
-			variable, _ := expr.Args[0].(*ast.ExprVar)
+			variable, _ := unwrapDocProjection(expr.Args[0]).(*ast.ExprVar)
 			if name, ok := expr.Args[1].(*ast.ExprStr); ok {
-				return variable, name.V
+				return variable, name.V, expr.Name == funcs.StructLookupOptionalFuncName
 			}
 		} else if operator, ok := expr.Args[0].(*ast.ExprStr); ok && operator.V == "or" {
 			return docProjection(expr.Args[1])
 		}
 	}
-	return nil, ""
+	return nil, "", false
+}
+
+func unwrapDocProjection(expr interfaces.Expr) interfaces.Expr {
+	switch x := expr.(type) {
+	case *ast.ExprParen:
+		return unwrapDocProjection(x.Inner)
+	case *ast.ExprBlock:
+		return unwrapDocProjection(x.Inner)
+	default:
+		return expr
+	}
 }
 
 func classParamCard(format, name string, param docClassParam) *hoverCard {
 	card := newHoverCard(format, "$"+param.arg.Name, "Used as a struct with these inferred fields:")
 	card.metadata("Kind", "Class parameter", false)
 	card.metadata("Class", name, true)
-	card.inferredFields("Fields", param.fields)
+	card.inferredFields("", param.fields)
 	return card
 }
 
@@ -343,14 +359,25 @@ func includeContractCard(params []docClassParam, name, format string) *hoverCard
 			card = newHoverCard(format, "include "+name, "Struct fields inferred from the class body.")
 			card.metadata("Kind", "Include contract", false)
 		}
-		card.inferredFields("Fields for $"+param.arg.Name, param.fields)
+		card.inferredFields(" for $"+param.arg.Name, param.fields)
 	}
 	return card
 }
 
-func (c *hoverCard) inferredFields(label string, fields []docContractField) {
-	c.label(label, false)
-	for _, field := range fields {
-		c.entry(field.name, field.typ)
+func (c *hoverCard) inferredFields(suffix string, fields []docContractField) {
+	add := func(label string, optional bool) {
+		labeled := false
+		for _, field := range fields {
+			if field.optional != optional {
+				continue
+			}
+			if !labeled {
+				c.label(label+suffix, false)
+				labeled = true
+			}
+			c.entry(field.name, field.typ)
+		}
 	}
+	add("Required fields", false)
+	add("Optional fields", true)
 }

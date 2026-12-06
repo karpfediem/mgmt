@@ -46,8 +46,8 @@ import (
 
 // CheckStaticTypes advises about type constraints the compiler did not need
 // to check in a successfully unified program: unused declarations that
-// contradict their explicit type and fields a class would require if its
-// unused bindings were used. A traversal failure is returned separately.
+// contradict their explicit type and class include argument fields that are
+// missing or unused. A traversal failure is returned separately.
 func CheckStaticTypes(ctx context.Context, program interfaces.Stmt) ([]error, error) {
 	var byBinding map[interfaces.Expr]*includeArgument
 	var arguments []*includeArgument
@@ -85,12 +85,15 @@ func CheckStaticTypes(ctx context.Context, program interfaces.Stmt) ([]error, er
 				if err != nil || typ.Kind != types.KindStruct {
 					continue
 				}
-				param := x.class.Args[i].Name
-				contract := &includeArgument{include: x, index: i, parameter: param, typ: typ}
+				param := x.class.Args[i]
+				contract := &includeArgument{include: x, index: i, parameter: param.Name, typ: typ}
+				if param.Type == nil {
+					contract.literal, _ = arg.(*ExprStruct)
+				}
 				if byBinding == nil {
 					byBinding = make(map[interfaces.Expr]*includeArgument)
 				}
-				byBinding[x.argScope.Variables[param]] = contract
+				byBinding[x.argScope.Variables[param.Name]] = contract
 				arguments = append(arguments, contract)
 			}
 		}
@@ -106,33 +109,63 @@ func CheckStaticTypes(ctx context.Context, program interfaces.Stmt) ([]error, er
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		call, ok := node.(*ExprCall)
-		if ok {
-			observeRequiredIncludeField(call, byBinding)
+		switch x := node.(type) {
+		case *ExprVar:
+			if x.scope != nil {
+				arg := byBinding[x.scope.Variables[x.Name]]
+				if arg != nil && arg.literal != nil {
+					arg.unprojected++
+				}
+			}
+		case *ExprCall:
+			observeIncludeField(x, byBinding)
+		case *StmtClass:
+			// A nested class can capture parameters in its definition
+			// scope even if its body has not been instantiated.
+			if x.scope != nil && len(x.scope.Chain) > 0 {
+				for _, binding := range x.scope.Variables {
+					if arg := byBinding[binding]; arg != nil {
+						arg.captured = true
+					}
+				}
+			}
 		}
 		return nil
 	}); err != nil {
 		return nil, err
 	}
+	// A written include may occur in multiple instantiated class bodies.
+	// Keep one advisory per message and source range, not per instance.
+	type warningSite struct {
+		file, message      string
+		line, col          int
+		endLine, endColumn int
+	}
+	var seen map[warningSite]struct{}
+	add := func(warning error) {
+		if warning == nil {
+			return
+		}
+		if located, ok := warning.(*interfaces.SourceError); ok {
+			area := located.Locations[0]
+			if file := area.SourceFile().URI(); file != "" {
+				line, col := area.Pos()
+				endLine, endCol := area.End()
+				site := warningSite{file, warning.Error(), line, col, endLine, endCol}
+				if _, exists := seen[site]; exists {
+					return
+				}
+				if seen == nil {
+					seen = make(map[warningSite]struct{})
+				}
+				seen[site] = struct{}{}
+			}
+		}
+		warnings = append(warnings, warning)
+	}
 	for _, arg := range arguments {
-		if len(arg.fields) == 0 {
-			continue
-		}
-		fields := slices.Sorted(maps.Keys(arg.fields))
-		locations := make([]*interfaces.Textarea, 1, len(fields)+1)
-		locations[0] = arg.include.SourceArea()
-		if node, ok := arg.include.Args[arg.index].(interface{ SourceArea() *interfaces.Textarea }); ok && node.SourceArea().IsSet() {
-			locations[0] = node.SourceArea()
-		}
-		for _, field := range fields {
-			locations = append(locations, arg.fields[field])
-		}
-		noun := "fields"
-		if len(arg.fields) == 1 {
-			noun = "field"
-		}
-		err := fmt.Errorf("include `%s` is missing %d inferred struct %s for `$%s`: %s", arg.include.Name, len(fields), noun, arg.parameter, strings.Join(fields, ", "))
-		warnings = append(warnings, interfaces.ErrorAt(err, locations...))
+		add(arg.missingFieldsWarning())
+		add(arg.unusedFieldsWarning())
 	}
 	return warnings, nil
 }
@@ -142,13 +175,17 @@ type includeArgument struct {
 	index     int
 	parameter string
 	typ       *types.Type
-	fields    map[string]*interfaces.Textarea
+	missing   map[string]*interfaces.Textarea
+
+	literal     *ExprStruct
+	read        map[string]bool
+	unprojected int
+	captured    bool
 }
 
-func observeRequiredIncludeField(call *ExprCall, byBinding map[interfaces.Expr]*includeArgument) {
-	// Only the grammar's optional lookup removes the field requirement.
-	// Ordinary lookup must pass Build even inside a runtime ExprExcept.
-	if call.Name != funcs.StructLookupFuncName {
+func observeIncludeField(call *ExprCall, byBinding map[interfaces.Expr]*includeArgument) {
+	optional := call.Name == funcs.StructLookupOptionalFuncName
+	if !optional && call.Name != funcs.StructLookupFuncName {
 		return
 	}
 	variable, ok := trueCallee(call.Args[0]).(*ExprVar)
@@ -159,17 +196,79 @@ func observeRequiredIncludeField(call *ExprCall, byBinding map[interfaces.Expr]*
 	if argument == nil {
 		return
 	}
-	// For the internal lookup the parser supplies a literal field argument.
+	// Both grammar productions supply a literal field argument. Apply
+	// visits the receiver first, so account for its use as a projection.
 	field := call.Args[1].(*ExprStr).V
-	if _, present := argument.typ.Map[field]; present {
+	if argument.literal != nil {
+		argument.unprojected--
+		if argument.read == nil {
+			argument.read = make(map[string]bool)
+		}
+		argument.read[field] = true
+	}
+	// Only the grammar's optional lookup removes the field requirement.
+	// Ordinary lookup must pass Build even inside a runtime ExprExcept.
+	if _, present := argument.typ.Map[field]; present || optional {
 		return
 	}
-	if argument.fields == nil {
-		argument.fields = make(map[string]*interfaces.Textarea)
+	if argument.missing == nil {
+		argument.missing = make(map[string]*interfaces.Textarea)
 	}
-	if _, recorded := argument.fields[field]; !recorded {
-		argument.fields[field] = call.SourceArea()
+	if _, recorded := argument.missing[field]; !recorded {
+		argument.missing[field] = call.SourceArea()
 	}
+}
+
+func (arg *includeArgument) missingFieldsWarning() error {
+	if len(arg.missing) == 0 {
+		return nil
+	}
+	fields := slices.Sorted(maps.Keys(arg.missing))
+	locations := make([]*interfaces.Textarea, 1, len(fields)+1)
+	locations[0] = arg.include.SourceArea()
+	if node, ok := arg.include.Args[arg.index].(interface{ SourceArea() *interfaces.Textarea }); ok && node.SourceArea().IsSet() {
+		locations[0] = node.SourceArea()
+	}
+	for _, field := range fields {
+		locations = append(locations, arg.missing[field])
+	}
+	noun := "fields"
+	if len(fields) == 1 {
+		noun = "field"
+	}
+	err := fmt.Errorf("include `%s` is missing %d inferred struct %s for `$%s`: %s", arg.include.Name, len(fields), noun, arg.parameter, strings.Join(fields, ", "))
+	return interfaces.ErrorAt(err, locations...)
+}
+
+func (arg *includeArgument) unusedFieldsWarning() error {
+	if arg.literal == nil || arg.unprojected != 0 || arg.captured {
+		return nil
+	}
+	var fields []string
+	var last *ExprStructField
+	for _, field := range arg.literal.Fields {
+		if !arg.read[field.Name] {
+			fields = append(fields, field.Name)
+			last = field
+		}
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	noun := "fields"
+	area := *arg.literal.SourceArea()
+	if len(fields) == 1 {
+		noun = "field"
+		if last.IsSet() {
+			line, col := last.Pos()
+			endLine, endCol := last.End()
+			area.Locate(line, col, endLine, endCol)
+		}
+	} else {
+		slices.Sort(fields)
+	}
+	err := fmt.Errorf("include `%s` supplies %d unused struct %s for `$%s`: %s", arg.include.Name, len(fields), noun, arg.parameter, strings.Join(fields, ", "))
+	return interfaces.ErrorAt(err, &area, arg.include.class.SourceArea())
 }
 
 // annotationInference collects native declaration constraints for an isolated

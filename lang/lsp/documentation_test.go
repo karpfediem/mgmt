@@ -120,26 +120,37 @@ func TestServeNativeDocumentationClassContracts(t *testing.T) {
 	provider := filepath.Join(root, "provider.mcl")
 	main := filepath.Join(root, "main.mcl")
 	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
-	const class = "class cell($st) {\n  $first str = $st->first\n  $items = $st->items\n  $active bool = $st->active <|> false\n}\n"
+	const class = `class cell($st) {
+  $maybe_first = $st->first <|> "default"
+  $first str = $st->first
+  $items = $st->items
+  $other str = (($st)->other) <|> "fallback"
+  $active bool = ($st)->active <|> false
+}
+`
 	text, pos := completionTestCursor(t, strings.Replace(class, "$st->first", "$s^t->first", 1))
 	writeWorkspaceSource(t, provider, text)
 	reply := serveReferenceSessionWithParams(t, params, referenceQuery("doc", "hover", workspaceTestURI(provider), pos.Line, pos.Character))["doc"]
-	checkDocumentationHover(t, text, reply, "markdown", "$st", "Class parameter", "`first\x60 (\x60str\x60)", "`items\x60", "`active\x60 (\x60bool\x60)")
+	checkDocumentationHover(t, text, reply, "markdown", "$st", "Class parameter",
+		"**Required fields**\n\n- `first` (`str`)\n- `items`\n- `other` (`str`)",
+		"**Optional fields**\n\n- `active` (`bool`)")
 
 	text, pos = completionTestCursor(t, "import \"provider.mcl\" as lib\ninclude lib.ce^ll(struct{first => \"demo\", active => true})\n")
 	writeWorkspaceSource(t, main, text)
 	reply = serveReferenceSessionWithParams(t, params, referenceQuery("doc", "hover", workspaceTestURI(main), pos.Line, pos.Character))["doc"]
-	checkDocumentationHover(t, text, reply, "markdown", "lib.cell", "include lib.cell", "Fields for $st", "`first\x60 (\x60str\x60)", "`items\x60")
+	checkDocumentationHover(t, text, reply, "markdown", "lib.cell", "include lib.cell",
+		"**Required fields for $st**\n\n- `first` (`str`)\n- `items`\n- `other` (`str`)",
+		"**Optional fields for $st**\n\n- `active` (`bool`)")
 
 	text, pos = completionTestCursor(t, "import \"provider.mcl\" as lib\ninclude lib.ce^ll()\n")
 	reply = serveReferenceSessionWithParams(t, params, openReferenceDocument(workspaceTestURI(main), 1, text), referenceQuery("doc", "hover", workspaceTestURI(main), pos.Line, pos.Character))["doc"]
-	checkDocumentationHover(t, text, reply, "markdown", "lib.cell", "Fields for $st", "`first` (`str`)", "`items`")
+	checkDocumentationHover(t, text, reply, "markdown", "lib.cell", "Required fields for $st", "`first` (`str`)", "`items`", "Optional fields for $st")
 
 	partial, cursor := completionTestCursor(t, "import \"provider.mcl\" as lib\ninclude lib.ce^")
 	reply = serveReferenceSessionWithParams(t, params, openReferenceDocument(workspaceTestURI(main), 1, partial), completionQuery("doc", workspaceTestURI(main), cursor))["doc"]
 	item := needCompletionItem(t, completionTestItems(t, reply), "cell", completionClass)
-	if item.Documentation == nil || !strings.Contains(item.Documentation.Value, "Fields for $st") ||
-		!strings.Contains(item.Documentation.Value, "`first` (`str`)") {
+	if item.Documentation == nil || !strings.Contains(item.Documentation.Value, "Required fields for $st") ||
+		!strings.Contains(item.Documentation.Value, "Optional fields for $st") {
 		t.Errorf("missing imported class completion contract: %+v", item.Documentation)
 	}
 }
