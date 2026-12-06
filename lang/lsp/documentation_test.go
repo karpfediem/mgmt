@@ -162,13 +162,80 @@ func TestServeNativeDocumentationImportOrigin(t *testing.T) {
 
 	text, cursor = completionTestCursor(t, `import "project/h^ttp/" as web`)
 	reply = serveReferenceSessionWithParams(t, params, openReferenceDocument(main, 1, text), referenceQuery("doc", "hover", main, cursor.Line, cursor.Character))["doc"]
-	checkReferenceNull(t, reply)
+	checkDocumentationHover(t, text, reply, "markdown", "project/http/", "Kind:** Module", "`response` (`function`)")
 
 	text, cursor = completionTestCursor(t, "import \"project/http/\" as web\n$value = web.res^")
 	reply = serveReferenceSessionWithParams(t, params, openReferenceDocument(main, 1, text), completionQuery("doc", main, cursor))["doc"]
 	item := needCompletionItem(t, completionTestItems(t, reply), "response", completionFunction)
 	if item.Documentation != nil {
 		t.Errorf("project member got unrelated native documentation: %+v", item.Documentation)
+	}
+}
+
+func TestServeNativeWorkspaceModuleCards(t *testing.T) {
+	t.Setenv(mgmtModulePathEnv, "")
+	root := t.TempDir()
+	const directory = "fixtures😀/widget/"
+	const importer = `import "fixtures😀/widget/" as chosen
+import "file.mcl"
+import "convert.mcl" as missing
+import "convert"
+`
+	main := workspaceTestURI(putDiscoveryInput(t, root, "app.mcl", importer))
+	metadata := putDiscoveryInput(t, root, directory+"metadata.yaml", "main: exports.mcl\n")
+	putDiscoveryInput(t, root, directory+"main.mcl", "$fallback = false\n")
+	entry := putDiscoveryInput(t, root, directory+"exports.mcl", `# SPDX-License-Identifier: GPL-3.0-only
+
+# Public widget exports.
+#
+# For use in a deployment.
+
+func render() { "widget" }
+class component() {
+	$hidden = "not exported"
+}
+$config = true
+`)
+	file := putDiscoveryInput(t, root, "file.mcl", "$value = true\n")
+	alias := advancePosition(importer, 0, strings.Index(importer, "chosen")+2, position{})
+	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
+	replies := serveReferenceSessionWithParams(t, params,
+		referenceQuery("directory", "hover", main, 0, 10),
+		referenceQuery("alias", "hover", main, alias.Line, alias.Character),
+		referenceQuery("file", "hover", main, 1, 10),
+		referenceQuery("missing", "hover", main, 2, 10),
+		referenceQuery("missing-alias", "hover", main, 2, 25),
+		referenceQuery("system", "hover", main, 3, 10),
+	)
+	want := []string{"```mcl\nimport \"" + directory + "\" as chosen\n```", "Public widget exports.\n\nFor use in a deployment.",
+		"**Kind:** Module", "**Default namespace:** `widget`", "**Source:** `" + entry + "`",
+		"**Symbols**\n\n- `component` (`class`)\n- `config` (`variable`)\n- `render` (`function`)"}
+	h := checkDocumentationHover(t, importer, replies["directory"], "markdown", directory, want...)
+	for _, excluded := range []string{"SPDX", "fallback", "hidden"} {
+		if strings.Contains(h.Contents.Value, excluded) {
+			t.Errorf("hover mentions %q: %s", excluded, h.Contents.Value)
+		}
+	}
+	checkDocumentationHover(t, importer, replies["alias"], "markdown", "chosen", want...)
+	checkDocumentationHover(t, importer, replies["file"], "markdown", "file.mcl", "**Default namespace:** `file`", file, "`value` (`variable`)")
+	checkReferenceNull(t, replies["missing"])
+	checkReferenceNull(t, replies["missing-alias"])
+	checkDocumentationHover(t, importer, replies["system"], "markdown", "convert", "Stdlib module", "`format_bool` (`function`)")
+
+	params = fmt.Sprintf(`{"rootUri":%q,"capabilities":{"textDocument":{"hover":{"contentFormat":["plaintext","markdown"]}}}}`, workspaceTestURI(root))
+	draft := filepath.Join(root, directory, "draft.mcl")
+	replies = serveReferenceSessionWithParams(t, params,
+		openReferenceDocument(workspaceTestURI(metadata), 1, "main: draft.mcl\n"),
+		openReferenceDocument(workspaceTestURI(draft), 1, "# Uses `draft` values.\n$buffer_value = true\n"),
+		referenceQuery("draft", "hover", main, alias.Line, alias.Character),
+	)
+	h = checkDocumentationHover(t, importer, replies["draft"], "plaintext", "chosen",
+		"import \""+directory+"\" as chosen\n\nUses draft values.", "Kind: Module", "Default namespace: widget",
+		"Source: "+draft, "Symbols:\n- buffer_value (variable)")
+	for _, excluded := range []string{"`", "**", "render", "exports.mcl"} {
+		if strings.Contains(h.Contents.Value, excluded) {
+			t.Errorf("plaintext overlay hover mentions %q: %s", excluded, h.Contents.Value)
+		}
 	}
 }
 

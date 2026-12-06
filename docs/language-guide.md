@@ -87,7 +87,9 @@ and replaces the workspace default; it is not a list of search paths.
 Use Go to Definition inside a quoted import to open its local MCL source.
 For `"handoff/"` beside `handoff/main.mcl`, it opens that file. If the
 module's `metadata.yaml` selects a different `main`, it opens that entry
-instead. A remote import has a target only if its module is already staged.
+instead. Hover over the quoted path or explicit alias to see the selected
+module's entry, available documentation and exports. A remote import has no
+source card until it resolves; hovering never downloads it.
 An import such as `"team/tools"` (no scheme, file extension, or trailing slash)
 names a system module. If it is unregistered, the compiler reports an error
 even when `team/tools/main.mcl` or `team/tools.mcl` exists on disk.

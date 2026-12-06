@@ -559,6 +559,56 @@ func docImport(stmt *ast.StmtImport) (*interfaces.ImportData, string) {
 	return info, alias
 }
 
+func workspaceModuleCard(format, alias string, info *interfaces.ImportData, path, text string) *hoverCard {
+	module := docModule{ImportPath: info.Name, DefaultNamespace: info.Alias}
+	program, _ := parseDocumentationSource(text)
+	if program == nil {
+		program = parser.LexParseEditorAST(text)
+	}
+	if prog, ok := program.(*ast.StmtProg); ok {
+		for _, stmt := range prog.Body {
+			if symbol := docDeclarationSymbol(stmt); symbol.Name != "" {
+				module.Symbols = append(module.Symbols, symbol)
+			}
+		}
+		sortDocSymbols(module.Symbols)
+		module.Symbols = slices.CompactFunc(module.Symbols, func(a, b docSymbol) bool {
+			return a.Name == b.Name && a.Kind == b.Kind
+		})
+	}
+	return module.card(format, "Module", alias, moduleSourceSummary(text), path)
+}
+
+// Use the first descriptive comment block in the source header. A license
+// header is not a module description, and comments after code are not global.
+func moduleSourceSummary(text string) string {
+	var block strings.Builder
+	var boilerplate bool
+	for line := range strings.SplitSeq(text, "\n") {
+		line = strings.TrimSpace(line)
+		if body, ok := strings.CutPrefix(line, "#"); ok {
+			body = strings.TrimSpace(body)
+			lower := strings.ToLower(body)
+			boilerplate = boilerplate || strings.Contains(lower, "copyright") || strings.Contains(lower, "spdx-")
+			block.WriteString(body)
+			block.WriteByte('\n')
+			continue
+		}
+		if summary := strings.TrimSpace(block.String()); summary != "" && !boilerplate {
+			return summary
+		}
+		if line != "" {
+			return ""
+		}
+		block.Reset()
+		boilerplate = false
+	}
+	if !boilerplate {
+		return strings.TrimSpace(block.String())
+	}
+	return ""
+}
+
 // eachScopeAt visits source scopes from the innermost toward the file scope.
 // This also works for an uninstantiated class body, which the compiler has
 // deliberately not scoped yet.

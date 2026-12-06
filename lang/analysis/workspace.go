@@ -147,12 +147,17 @@ func (s *WorkspaceSnapshot) workspace(entry string) (*workspaceFS, error) {
 	if _, ok := s.files[entry]; !ok || !workspaceInput(entry) {
 		return nil, fmt.Errorf("entry %q is not in the workspace snapshot", entry)
 	}
+	imports := s.imports
+	if imports != nil && len(imports.CheckoutRoots) != 0 {
+		scoped := imports.ForEntry(entry)
+		imports = &scoped
+	}
 	return &workspaceFS{
 		rootPath: s.root,
 		overlays: s.files,
 		blocked:  s.blocked,
 		dirs:     s.dirs,
-		imports:  s.imports,
+		imports:  imports,
 		sources:  make(map[string]*source),
 	}, nil
 }

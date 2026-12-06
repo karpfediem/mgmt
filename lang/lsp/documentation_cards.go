@@ -146,27 +146,7 @@ func (t docTarget) card(format string) *hoverCard {
 		card.source(symbol.SourceFile, symbol.SourceLine)
 		return card
 	case t.Module != nil:
-		module := t.Module
-		definition := "import " + strconv.Quote(module.ImportPath)
-		if t.written != "" {
-			definition += " as " + t.written
-		}
-		card := newHoverCard(format, definition, "")
-		card.metadata("Kind", "Stdlib module", false)
-		card.metadata("Default namespace", module.DefaultNamespace, true)
-		card.source(module.SourceDir, 0)
-		if len(module.Symbols) > 0 {
-			card.label("Symbols", false)
-			const limit = 20
-			for i := range module.Symbols[:min(limit, len(module.Symbols))] {
-				symbol := &module.Symbols[i]
-				card.entry(symbol.Name, catalogSymbolKind(symbol))
-			}
-			if len(module.Symbols) > limit {
-				card.text.WriteString("\n\n" + strconv.Itoa(len(module.Symbols)-limit) + " more symbols.")
-			}
-		}
-		return card
+		return t.Module.card(format, "Stdlib module", t.written, "", t.Module.SourceDir)
 	case t.Field != nil:
 		field := t.Field
 		if t.Resource == nil {
@@ -225,6 +205,29 @@ func (t docTarget) card(format string) *hoverCard {
 	default:
 		return nil
 	}
+}
+
+func (m *docModule) card(format, kind, alias, summary, source string) *hoverCard {
+	definition := "import " + strconv.Quote(m.ImportPath)
+	if alias != "" {
+		definition += " as " + alias
+	}
+	card := newHoverCard(format, definition, summary)
+	card.metadata("Kind", kind, false)
+	card.metadata("Default namespace", m.DefaultNamespace, true)
+	card.source(source, 0)
+	if len(m.Symbols) > 0 {
+		card.label("Symbols", false)
+		const limit = 20
+		for i := range m.Symbols[:min(limit, len(m.Symbols))] {
+			symbol := &m.Symbols[i]
+			card.entry(symbol.Name, catalogSymbolKind(symbol))
+		}
+		if len(m.Symbols) > limit {
+			card.text.WriteString("\n\n" + strconv.Itoa(len(m.Symbols)-limit) + " more symbols.")
+		}
+	}
+	return card
 }
 
 func catalogSymbolDefinition(written string, symbol *docSymbol) string {

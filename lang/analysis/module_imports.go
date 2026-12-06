@@ -52,6 +52,28 @@ type WorkspaceImports struct {
 	// CheckoutMetadata maps a staged metadata path to its checked physical
 	// path. Discovery fills it before compiling an immutable snapshot.
 	CheckoutMetadata map[string]string
+	// CheckoutWorkspaces scopes stage aliases to their requesting workspace
+	// when selected locally. Downloaded aliases have no workspace binding.
+	CheckoutWorkspaces map[string]string
+	// CheckoutRoots permits only the explicitly selected subtree or the
+	// validated download repository, never its parent.
+	CheckoutRoots map[string]WorkspaceCheckoutRoot
+	// EntryWorkspace carries the requesting program's scope when a cached
+	// dependency outside the workspace imports another managed module.
+	EntryWorkspace string
+}
+
+// WorkspaceCheckoutRoot describes one verified physical checkout boundary.
+type WorkspaceCheckoutRoot struct {
+	Workspace string // set for workspace-bound local selections
+	Module    string // module subdirectory within a downloaded repository
+}
+
+// ForEntry sets the workspace from a compiler entry, not from disk paths
+// reached later through its dependency graph.
+func (p WorkspaceImports) ForEntry(entry string) WorkspaceImports {
+	p.EntryWorkspace = p.checkoutWorkspace(filepath.Dir(entry))
+	return p
 }
 
 // Boundary returns the most specific applicable local import boundary.
@@ -63,9 +85,23 @@ func (p WorkspaceImports) Boundary(base string) string {
 	return p.overlayBoundary(base)
 }
 
+func (p WorkspaceImports) checkoutBoundary(base string) string {
+	if len(p.CheckoutRoots) != 0 {
+		for dir := base; ; dir = filepath.Dir(dir) {
+			if _, ok := p.CheckoutRoots[dir]; ok {
+				return dir
+			}
+			if filepath.Dir(dir) == dir {
+				break
+			}
+		}
+	}
+	return ""
+}
+
 func (p WorkspaceImports) diskBoundary(base string) string {
-	best := ""
-	if containsDirectory(p.ModulePath, base) {
+	best := p.checkoutBoundary(base)
+	if len(p.ModulePath) > len(best) && containsDirectory(p.ModulePath, base) {
 		best = p.ModulePath
 	}
 	for _, root := range p.WorkspaceRoots {
@@ -84,7 +120,10 @@ func (p WorkspaceImports) checkoutWorkspace(base string) string {
 			best = root
 		}
 	}
-	return best
+	if best != "" {
+		return best
+	}
+	return p.CheckoutRoots[p.checkoutBoundary(base)].Workspace
 }
 
 func (p WorkspaceImports) overlayBoundary(base string) string {
@@ -118,6 +157,12 @@ func (p WorkspaceImports) AllowsRelative(base, name string) bool {
 	if root == "" || filepath.IsAbs(name) || strings.ContainsRune(name, 0) {
 		return false
 	}
+	// A downloaded sibling may be a leaf input. But once its raw lookup
+	// has crossed above the stage symlink, stock mgmt's cleaned base no
+	// longer denotes that physical directory for a relative import.
+	if module := p.CheckoutRoots[root].Module; module != "" && !containsDirectory(module, base) {
+		return false
+	}
 	dir := base
 	down := false
 	for part := range strings.SplitSeq(name, string(filepath.Separator)) {
@@ -141,7 +186,7 @@ func (p WorkspaceImports) modulePath(base string) string {
 	if p.ModulePath != "" {
 		return p.ModulePath
 	}
-	if root := p.diskBoundary(filepath.Clean(base)); root != "" {
+	if root := p.checkoutWorkspace(base); root != "" {
 		return filepath.Join(root, interfaces.ModuleDirectory)
 	}
 	return ""
@@ -201,12 +246,17 @@ func (p WorkspaceImports) resolveRemote(base string, metadata *interfaces.Metada
 			if metadata != nil && metadata.Main != "" {
 				workspaceBase = filepath.Dir(filepath.Join(base, metadata.Main))
 			}
-			if root := p.checkoutWorkspace(workspaceBase); root != "" {
-				physical := p.CheckoutMetadata[path]
-				if physical == "" && discoverCheckout != nil {
-					physical = discoverCheckout(path, root)
+			workspace := p.checkoutWorkspace(workspaceBase)
+			if workspace == "" && p.checkoutBoundary(filepath.Clean(workspaceBase)) != "" {
+				workspace = p.EntryWorkspace
+			}
+			physical := p.CheckoutMetadata[path]
+			if physical != "" {
+				if scope := p.CheckoutWorkspaces[path]; scope == "" || scope == workspace {
+					return physical
 				}
-				if physical != "" && containsDirectory(root, physical) {
+			} else if discoverCheckout != nil {
+				if physical := discoverCheckout(path, workspace); physical != "" {
 					return physical
 				}
 			}

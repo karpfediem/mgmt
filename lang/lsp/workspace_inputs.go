@@ -224,7 +224,8 @@ func (w *workspaceInputs) disk(root string) (*os.Root, error) {
 	if disk, ok := w.disks[root]; ok {
 		return disk.root, disk.err
 	}
-	if root == "" || root != w.imports.ModulePath && !slices.Contains(w.imports.WorkspaceRoots, root) {
+	_, checkout := w.imports.CheckoutRoots[root]
+	if root == "" || root != w.imports.ModulePath && !slices.Contains(w.imports.WorkspaceRoots, root) && !checkout {
 		return nil, fs.ErrNotExist // overlay-only boundary
 	}
 	fd, err := openGuardedRoot(root)

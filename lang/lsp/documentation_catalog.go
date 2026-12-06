@@ -235,12 +235,29 @@ func (m *docModule) loadEmbeddedDocumentation() {
 			}
 		}
 	}
-	slices.SortFunc(m.Symbols, func(a, b docSymbol) int {
+	sortDocSymbols(m.Symbols)
+}
+
+func sortDocSymbols(symbols []docSymbol) {
+	slices.SortFunc(symbols, func(a, b docSymbol) int {
 		if c := cmp.Compare(a.Name, b.Name); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.Kind, b.Kind)
 	})
+}
+
+func docDeclarationSymbol(stmt interfaces.Stmt) docSymbol {
+	switch stmt := stmt.(type) {
+	case *ast.StmtFunc:
+		return docSymbol{Name: stmt.Name, Kind: "function"}
+	case *ast.StmtBind:
+		return docSymbol{Name: stmt.Ident, Kind: "var"}
+	case *ast.StmtClass:
+		return docSymbol{Name: stmt.Name, Kind: "class"}
+	default:
+		return docSymbol{}
+	}
 }
 
 func (m *docModule) addEmbeddedDeclarations(text, source string) {
@@ -249,25 +266,23 @@ func (m *docModule) addEmbeddedDeclarations(text, source string) {
 		return
 	}
 	for _, stmt := range program.(*ast.StmtProg).Body {
-		var s docSymbol
+		s := docDeclarationSymbol(stmt)
+		if s.Name == "" {
+			continue
+		}
 		switch stmt := stmt.(type) {
 		case *ast.StmtFunc:
-			s.Name, s.Kind = stmt.Name, "function"
 			s.signatures = sync.OnceValue(func() []string { return embeddedSignatures(stmt) })
 		case *ast.StmtBind:
-			s.Name, s.Kind = stmt.Ident, "var"
 			if stmt.Type != nil {
 				s.variableType = stmt.Type.String
 			}
 		case *ast.StmtClass:
-			s.Name, s.Kind = stmt.Name, "class"
 			if len(stmt.Args) > 0 {
 				s.classContract = sync.OnceValue(func() []docClassParam {
 					return newDocFile(text, program).classContract(stmt)
 				})
 			}
-		default:
-			continue
 		}
 		row, _ := stmt.(interfaces.PositionableNode).Pos()
 		s.SourceFile, s.SourceLine = source, row+1

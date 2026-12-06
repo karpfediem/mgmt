@@ -212,14 +212,14 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 			return result, nil
 		}
 	}
+	var importQuery *workspaceImportQuery
+	if isHover || method == "textDocument/definition" {
+		importQuery = &workspaceImportQuery{source: filename, position: pos, hover: isHover}
+	}
 	if isHover {
 		imports := completionWorkspace{ctx: ctx, server: s, entry: filename}
 		defer imports.close()
 		documents.importClass = imports.importClass
-	}
-	var importQuery *workspaceImportQuery
-	if method == "textDocument/definition" {
-		importQuery = &workspaceImportQuery{source: filename, position: pos}
 	}
 	if len(s.roots) != 0 || s.modulePath != "" {
 		workspace := s.workspace.discover(ctx, s.roots, s.modulePath, snapshot.files, snapshot.ambiguous, filename, s.sharedModuleSource(filename), importQuery)
@@ -228,7 +228,7 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 				return nil, &responseError{Code: codeRequestFailed, Message: "Workspace analysis limit exceeded"}
 			}
 			if importQuery != nil && importQuery.selected != nil {
-				return importQuery.location(workspace, snapshot), nil
+				return importQuery.result(workspace, snapshot, s.hoverFormat), nil
 			}
 			if isHover && !open {
 				if text, found := workspace.sources[filename]; found {
@@ -247,14 +247,14 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 	if s.modulePath != "" || importQuery != nil && importQuery.at(doc.text) != nil {
 		if g := s.forwardWorkspace(ctx, filename); g != nil {
 			defer g.close()
-			g.definition = importQuery
+			g.importQuery = importQuery
 			g.addEntry(g.metadataEntry(filename))
 			view := g.discovery(filename)
 			if view.incomplete {
 				return nil, &responseError{Code: codeRequestFailed, Message: "Workspace analysis limit exceeded"}
 			}
 			if importQuery != nil && importQuery.selected != nil {
-				return importQuery.location(view, snapshot), nil
+				return importQuery.result(view, snapshot, s.hoverFormat), nil
 			}
 			return s.workspaceReference(ctx, snapshot, view, method, filename, pos, includeDeclaration, documents)
 		}

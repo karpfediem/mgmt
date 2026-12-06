@@ -414,7 +414,8 @@ func TestServeWorkspaceDoesNotChooseAmbiguousDefinition(t *testing.T) {
 	}
 	shared := filepath.Join(sharedDir, "bindings.mcl")
 	writeWorkspaceSource(t, filepath.Join(sharedDir, "metadata.yaml"), "main: bindings.mcl\n")
-	writeWorkspaceSource(t, shared, "import \"git://example.invalid/pkg\" as dep\n$value = $dep.value\n")
+	const sharedText = "import \"git://example.invalid/pkg\" as dep\n$value = $dep.value\n"
+	writeWorkspaceSource(t, shared, sharedText)
 	for _, dir := range []string{"a", "b"} {
 		project := filepath.Join(root, dir)
 		vendored := filepath.Join(project, "vendor", "example.invalid", "pkg")
@@ -436,10 +437,12 @@ func TestServeWorkspaceDoesNotChooseAmbiguousDefinition(t *testing.T) {
 		referenceQuery("b-caller", "definition", bURI, 1, 8),
 		referenceQuery("ambiguous-use", "definition", sharedURI, 1, 10),
 		referenceQuery("ambiguous-import", "definition", sharedURI, 0, 14),
+		referenceQuery("ambiguous-import-hover", "hover", sharedURI, 0, 14),
 		findReferenceQuery("ambiguous-references", sharedURI, position{1, 10}, true),
 		openReferenceDocument(workspaceTestURI(filepath.Join(root, "b", "metadata.yaml")), 1, "main: start.mcl\npath: absent/\n"),
 		referenceQuery("only-a-resolves", "definition", sharedURI, 1, 10),
 		referenceQuery("only-a-import", "definition", sharedURI, 0, 14),
+		referenceQuery("only-a-import-hover", "hover", sharedURI, 0, 14),
 	)
 	sharedDecl := workspaceLocation(shared, 1, 1, 6)
 	checkReferenceLocation(t, replies["a-caller"], sharedDecl.URI, sharedDecl.Range)
@@ -447,10 +450,13 @@ func TestServeWorkspaceDoesNotChooseAmbiguousDefinition(t *testing.T) {
 	checkReferenceLocation(t, replies["b-caller"], sharedDecl.URI, sharedDecl.Range)
 	checkReferenceNull(t, replies["ambiguous-use"])
 	checkReferenceNull(t, replies["ambiguous-import"])
+	checkReferenceNull(t, replies["ambiguous-import-hover"])
 	checkReferenceLocations(t, replies["ambiguous-references"])
 	aExport := workspaceLocation(filepath.Join(root, "a", "vendor", "example.invalid", "pkg", "export.mcl"), 0, 1, 6)
 	checkReferenceLocation(t, replies["only-a-resolves"], aExport.URI, aExport.Range)
 	checkReferenceLocation(t, replies["only-a-import"], aExport.URI, sourceRange{})
+	checkDocumentationHover(t, sharedText, replies["only-a-import-hover"], "markdown", "git://example.invalid/pkg",
+		filepath.Join(root, "a", "vendor", "example.invalid", "pkg", "export.mcl"), "`value` (`variable`)")
 }
 
 func TestServeWorkspaceCallableReferences(t *testing.T) {
@@ -842,12 +848,17 @@ func TestServeLooseImportPathDefinitionUsesOnlyOpenFiles(t *testing.T) {
 	root := t.TempDir()
 	dependency := strings.Replace(workspaceTestURI(putDiscoveryInput(t, root, "child/main.mcl", "$value = true\n")), "file:///", "file://localhost/", 1)
 	main := workspaceTestURI(filepath.Join(root, "top.mcl"))
+	const importer = "import \"child/\" as child\n@\n"
 	replies := serveReferenceSession(t,
-		openReferenceDocument(main, 1, "import \"child/\" as child\n@\n"),
+		openReferenceDocument(main, 1, importer),
 		referenceQuery("no-disk-authority", "definition", main, 0, 10),
+		referenceQuery("no-disk-hover", "hover", main, 0, 10),
 		openReferenceDocument(dependency, 1, "$value = false\n"),
 		referenceQuery("open-module", "definition", main, 0, 10),
+		referenceQuery("open-module-hover", "hover", main, 0, 10),
 	)
 	checkReferenceNull(t, replies["no-disk-authority"])
+	checkReferenceNull(t, replies["no-disk-hover"])
 	checkReferenceLocation(t, replies["open-module"], dependency, sourceRange{})
+	checkDocumentationHover(t, importer, replies["open-module-hover"], "markdown", "child/", filepath.Join(root, "child", "main.mcl"), "`value` (`variable`)")
 }
