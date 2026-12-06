@@ -30,6 +30,7 @@
 package lsp
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -130,14 +131,24 @@ func TestServeNativeDocumentationClassContracts(t *testing.T) {
 `
 	text, pos := completionTestCursor(t, strings.Replace(class, "$st->first", "$s^t->first", 1))
 	writeWorkspaceSource(t, provider, text)
-	reply := serveReferenceSessionWithParams(t, params, referenceQuery("doc", "hover", workspaceTestURI(provider), pos.Line, pos.Character))["doc"]
-	checkDocumentationHover(t, text, reply, "markdown", "$st", "Class parameter",
+	providerURI := workspaceTestURI(provider)
+	replies := serveReferenceSessionWithParams(t, params,
+		referenceQuery("class", "hover", providerURI, 0, len("class cell")),
+		referenceQuery("parameter", "hover", providerURI, pos.Line, pos.Character))
+	h := checkDocumentationHover(t, text, replies["class"], "markdown", "cell",
+		"```mcl\nclass cell($st)\n```", "**Kind:** Class", fmt.Sprintf("**Source:** `%s:1`", provider),
+		"**Required fields for $st**\n\n- `first` (`str`)\n- `items`\n- `other` (`str`)",
+		"**Optional fields for $st**\n\n- `active` (`bool`)")
+	if strings.Contains(h.Contents.Value, "Include contract") {
+		t.Errorf("class declaration labeled as an include: %s", h.Contents.Value)
+	}
+	checkDocumentationHover(t, text, replies["parameter"], "markdown", "$st", "Class parameter",
 		"**Required fields**\n\n- `first` (`str`)\n- `items`\n- `other` (`str`)",
 		"**Optional fields**\n\n- `active` (`bool`)")
 
 	text, pos = completionTestCursor(t, "import \"provider.mcl\" as lib\ninclude lib.ce^ll(struct{first => \"demo\", active => true})\n")
 	writeWorkspaceSource(t, main, text)
-	reply = serveReferenceSessionWithParams(t, params, referenceQuery("doc", "hover", workspaceTestURI(main), pos.Line, pos.Character))["doc"]
+	reply := serveReferenceSessionWithParams(t, params, referenceQuery("doc", "hover", workspaceTestURI(main), pos.Line, pos.Character))["doc"]
 	checkDocumentationHover(t, text, reply, "markdown", "lib.cell", "include lib.cell",
 		"**Required fields for $st**\n\n- `first` (`str`)\n- `items`\n- `other` (`str`)",
 		"**Optional fields for $st**\n\n- `active` (`bool`)")
@@ -152,6 +163,249 @@ func TestServeNativeDocumentationClassContracts(t *testing.T) {
 	if item.Documentation == nil || !strings.Contains(item.Documentation.Value, "Required fields for $st") ||
 		!strings.Contains(item.Documentation.Value, "Optional fields for $st") {
 		t.Errorf("missing imported class completion contract: %+v", item.Documentation)
+	}
+}
+
+func TestServeNativeDocumentationRemoteClass(t *testing.T) {
+	root, modules := t.TempDir(), t.TempDir()
+	t.Setenv(mgmtModulePathEnv, modules)
+	readModule := func(module string) string {
+		t.Helper()
+		source, err := os.ReadFile(filepath.Join("..", "..", "modules", module, "main.mcl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(source)
+	}
+
+	// Use the shipped declarations and include rather than inferring a
+	// signature from the include's string argument.
+	const repository = "https://github.com/purpleidea/mgmt"
+	const relative = "github.com/purpleidea/mgmt/modules/misc"
+	digest := sha256.Sum256([]byte(repository + "\x00" + relative))
+	cache := filepath.Join(modules, ".mgmt", "downloads", fmt.Sprintf("%x", digest))
+	target := filepath.Join(cache, "modules", "misc")
+	const leaf = "https://example.test/team/leaf"
+	miscSource := readModule("misc")
+	source := "import \"" + leaf + "\" as leaf\n" + miscSource
+	provider := putDiscoveryInput(t, target, "entry.mcl", source)
+	putDiscoveryInput(t, target, "metadata.yaml", "main: entry.mcl\n")
+	stage := filepath.Join(modules, relative)
+	publishTestCheckoutLink(t, stage, target, map[string]any{
+		"version": 2, "targetDirectory": target, "role": "downloaded", "repository": repository,
+	})
+	selected := filepath.Join(root, "selected")
+	putDiscoveryInput(t, selected, "metadata.yaml", "main: entry.mcl\n")
+	putDiscoveryInput(t, selected, "entry.mcl", "$available = true\n")
+	publishTestCheckoutLink(t, filepath.Join(modules, "example.test/team/leaf"), selected, map[string]any{
+		"version": 2, "targetDirectory": selected, "role": "local", "workspace": root,
+	})
+
+	// The importer has an unrelated error, and the include is inside an
+	// uninstantiated class. Lookup must intentionally scope just this import.
+	importer := "import \"unavailable.mcl\"\n" + readModule("etcd")
+	const name = "misc.systemd_daemon_reload"
+	start := strings.Index(importer, "include "+name+"(\"systemctl daemon-reload\")")
+	decl := strings.Index(source, "class systemd_daemon_reload($name)")
+	if start < 0 || decl < 0 {
+		t.Fatal("the shipped systemd_daemon_reload example changed")
+	}
+	pos := advancePosition(importer, 0, start+len("include "+name), position{})
+	line := advancePosition(source, 0, decl, position{}).Line + 1
+	main := workspaceTestURI(filepath.Join(root, "main.mcl"))
+	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
+	query := func() testReply {
+		return serveReferenceSessionWithParams(t, params, openReferenceDocument(main, 1, importer),
+			referenceQuery("doc", "hover", main, pos.Line, pos.Character))["doc"]
+	}
+	checkClass := func(provider string, line int) {
+		t.Helper()
+		checkDocumentationHover(t, importer, query(), "markdown", name,
+			"```mcl\nclass misc.systemd_daemon_reload($name)\n```",
+			"systemd_daemon_reload creates an exec which runs a systemctl daemon-reload if\none is needed.",
+			"attach an edge to it.\nTODO: can we use: systemctl show foo.service --property=NeedDaemonReload",
+			fmt.Sprintf("**Source:** `%s:%d`", provider, line))
+	}
+	checkClass(provider, line)
+
+	if err := os.Remove(filepath.Join(checkoutStateDirectory(stage), checkoutStateFile)); err != nil {
+		t.Fatal(err)
+	}
+	checkReferenceNull(t, query())
+
+	// A conventional staged module is authorized without checkout-link
+	// metadata and must document its own declaration path.
+	if err := os.Remove(stage); err != nil {
+		t.Fatal(err)
+	}
+	putDiscoveryInput(t, stage, "metadata.yaml", "main: main.mcl\n")
+	provider = putDiscoveryInput(t, stage, "main.mcl", miscSource)
+	checkClass(provider, line-1)
+}
+
+func TestServeNativeDocumentationClassSignatures(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(mgmtModulePathEnv, "")
+	path := filepath.Join(root, "main.mcl")
+	main := workspaceTestURI(path)
+	provider := putDiscoveryInput(t, root, "provider.mcl", `# Provider handles a value.
+#
+# The second parameter is optional in the caller's data model.
+class widget(
+	$value,
+	$opts map{str: int},
+) {}
+`)
+	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
+	for _, tc := range []struct {
+		name, source, span, signature, declaration, prose, kind string
+	}{
+		{"local without parentheses", "# Detached description.\n\nclass empty {}\ninclude em^pty\n", "empty",
+			"class empty", path + ":3", "", "Class"},
+		{"local explicit empty parameters", "class empty() {}\ninclude em^pty()\n", "empty",
+			"class empty()", path + ":1", "", "Class"},
+		{"local untyped argument", "# Keeps the written name.\nclass item($name) {\n  print $name {}\n}\ninclude it^em(\"text\")\n", "item",
+			"class item($name)", path + ":2", "Keeps the written name.", "Class"},
+		{"forward local include", "include la^ter(\"text\")\n# Declared below its use.\nclass later($name) {}\n", "later",
+			"class later($name)", path + ":3", "Declared below its use.", "Class"},
+		{"imported alias and multiple arguments", "import \"provider.mcl\" as chosen\ninclude cho^sen . widget(\"text\", {})\n", "chosen . widget",
+			"class chosen.widget(\n\t$value,\n\t$opts map{str: int},\n)", provider + ":4",
+			"Provider handles a value.\n\nThe second parameter is optional in the caller's data model.", "Class"},
+		{"bundled class", "import \"example\" as chosen\ninclude chosen.te^st1\n", "chosen.test1",
+			"class chosen.test1", "lang/core/example/test1.mcl:39", "This is a native (mcl) class.", "Stdlib class"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text, pos := completionTestCursor(t, tc.source)
+			reply := serveReferenceSessionWithParams(t, params, openReferenceDocument(main, 1, text),
+				referenceQuery("doc", "hover", main, pos.Line, pos.Character))["doc"]
+			want := []string{"```mcl\n" + tc.signature + "\n```", tc.declaration, "**Kind:** " + tc.kind}
+			if tc.prose != "" {
+				want = append(want, tc.prose)
+			}
+			h := checkDocumentationHover(t, text, reply, "markdown", tc.span, want...)
+			if strings.Contains(h.Contents.Value, "Detached description") || strings.Contains(h.Contents.Value, "inferred fields") {
+				t.Errorf("hover contains unrelated text: %s", h.Contents.Value)
+			}
+		})
+	}
+}
+
+func TestServeNativeDocumentationClassExample(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "examples", "lang", "class-include.mcl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	path := filepath.Join(t.TempDir(), "class-include.mcl")
+	uri := workspaceTestURI(path)
+	queries := []string{openReferenceDocument(uri, 1, text)}
+	cases := []struct {
+		line, declaration   int
+		prefix, name, params string
+	}{
+		{2, 2, "class ", "foo", ""},
+		{12, 12, "class ", "bar", "($a, $b)"},
+		{20, 2, "include ", "foo", ""},
+		{21, 2, "include ", "foo", ""},
+		{22, 12, "include ", "bar", "($a, $b)"},
+		{23, 12, "include ", "bar", "($a, $b)"},
+		{24, 12, "include ", "bar", "($a, $b)"},
+	}
+	for _, tc := range cases {
+		queries = append(queries, referenceQuery(fmt.Sprint(tc.line), "hover", uri, tc.line-1, len(tc.prefix+tc.name)))
+	}
+	replies := serveReferenceSession(t, queries...)
+	for _, tc := range cases {
+		t.Run(fmt.Sprint(tc.line), func(t *testing.T) {
+			want := []string{"```mcl\nclass " + tc.name + tc.params + "\n```", "**Kind:** Class", fmt.Sprintf("**Source:** `%s:%d`", path, tc.declaration)}
+			if tc.name == "bar" {
+				want = append(want, "a parameterized class")
+			}
+			h := checkDocumentationHover(t, text, replies[fmt.Sprint(tc.line)], "markdown", tc.name, want...)
+			at := sourceRange{
+				Start: position{tc.line - 1, len(tc.prefix)},
+				End:   position{tc.line - 1, len(tc.prefix + tc.name)},
+			}
+			if *h.Range != at {
+				t.Errorf("hover returned %+v instead of the selected occurrence %+v", *h.Range, at)
+			}
+			for _, body := range []string{"duplicate", "inside foo", "inside bar"} {
+				if strings.Contains(h.Contents.Value, body) {
+					t.Errorf("hover borrowed a body or call-site comment: %s", h.Contents.Value)
+				}
+			}
+		})
+	}
+}
+
+func TestServeNativeDocumentationClassDeclarationOverlay(t *testing.T) {
+	root := t.TempDir()
+	path := putDiscoveryInput(t, root, "main.mcl", `class widget($saved str) {}
+class component {
+  class widget($old bool) {}
+}
+`)
+	const edited = `# The outer widget.
+class widget($outer str) {}
+class component {
+  # The nested widget, from the unsaved buffer.
+  class widget($inner int, $flag) { # The preceding comment is more descriptive.
+  }
+  include widget(42, true)
+}
+`
+	uri := workspaceTestURI(path)
+	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
+	replies := serveReferenceSessionWithParams(t, params,
+		openReferenceDocument(uri, 1, "class widget($saved str) {}\n"),
+		changeReferenceDocument(uri, 2, edited),
+		referenceQuery("outer", "hover", uri, 1, len("class wid")),
+		referenceQuery("nested", "hover", uri, 4, len("  class wid")),
+		referenceQuery("include", "hover", uri, 6, len("  include wid")))
+	checkDocumentationHover(t, edited, replies["outer"], "markdown", "widget", "class widget($outer str)", "The outer widget.", path+":2")
+	for _, target := range []string{"nested", "include"} {
+		h := checkDocumentationHover(t, edited, replies[target], "markdown", "widget",
+			"class widget($inner int, $flag)", "The nested widget, from the unsaved buffer.", path+":5")
+		if strings.Contains(h.Contents.Value, "The preceding comment is more descriptive.") {
+			t.Errorf("hover used the inline comment instead of the preceding comment: %s", h.Contents.Value)
+		}
+	}
+
+	const untitled = "untitled:ClassDocumentation"
+	text, pos := completionTestCursor(t, "# No file has been saved yet.\nclass dra^ft() {}\n")
+	reply := serveReferenceSession(t, openReferenceDocument(untitled, 1, text),
+		referenceQuery("draft", "hover", untitled, pos.Line, pos.Character))["draft"]
+	checkDocumentationHover(t, text, reply, "markdown", "draft", "class draft()", "No file has been saved yet.", untitled+":2")
+}
+
+func TestServeNativeDocumentationClassScope(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(mgmtModulePathEnv, "")
+	main := workspaceTestURI(filepath.Join(root, "main.mcl"))
+	outer := putDiscoveryInput(t, root, "outer.mcl", "# Outer widget.\nclass widget($outer) {}\n")
+	inner := putDiscoveryInput(t, root, "inner.mcl", "# Inner widget.\nclass widget($inner) {}\n")
+	putDiscoveryInput(t, root, "unrelated.mcl", "class different {}\n")
+	params := fmt.Sprintf(`{"rootUri":%q}`, workspaceTestURI(root))
+	for _, tc := range []struct {
+		name, inner, decl, signature, prose string
+	}{
+		{"inner alias wins", `import "inner.mcl" as chosen`, inner, "class chosen.widget($inner)", "Inner widget."},
+		{"resolved import without member", `import "unrelated.mcl" as chosen`, outer, "class chosen.widget($outer)", "Outer widget."},
+		{"unresolved import may shadow", `import "missing.mcl" as chosen`, "", "", ""},
+		{"duplicate alias", "import \"unrelated.mcl\" as chosen\nimport \"inner.mcl\" as chosen", "", "", ""},
+		{"unscoped include alias", "class wrapper {}\ninclude wrapper as chosen", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text, pos := completionTestCursor(t, "import \"outer.mcl\" as chosen\nclass caller {\n"+tc.inner+"\ninclude chosen.wid^get()\n}\n")
+			reply := serveReferenceSessionWithParams(t, params, openReferenceDocument(main, 1, text),
+				referenceQuery("doc", "hover", main, pos.Line, pos.Character))["doc"]
+			if tc.decl == "" {
+				checkReferenceNull(t, reply)
+				return
+			}
+			checkDocumentationHover(t, text, reply, "markdown", "chosen.widget",
+				"```mcl\n"+tc.signature+"\n```", tc.prose, tc.decl+":2")
+		})
 	}
 }
 

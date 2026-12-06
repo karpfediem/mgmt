@@ -86,6 +86,7 @@ func (w *completionWorkspace) importScope(imp *interfaces.ImportData, classDocs 
 		return analysis.CompletionImportExports{}
 	}
 	g := w.graph
+	g.entryWorkspace = g.imports.ForEntry(w.entry).EntryWorkspace
 	metadataPath, metadata := w.metadata(g.boundary(w.entry), func(name string) *interfaces.Metadata {
 		if source := g.read(name); source != nil {
 			return source.metadata
@@ -102,15 +103,13 @@ func (w *completionWorkspace) importScope(imp *interfaces.ImportData, classDocs 
 		g.read(w.entry)
 	}
 	if filename := g.importInput(base, metadata, imp); filename != "" {
-		g.visit(filename, parent, 0)
+		g.visit(filename, parent, 1)
 	}
 	return analyze(g.compiler(), w.entry, metadataPath)
 }
 
-func (w *completionWorkspace) importClass(imp *interfaces.ImportData, name string) (analysis.CompletionClassDeclaration, bool) {
-	exports := w.importScope(imp, true)
-	declaration, ok := exports.ClassDeclarations[name]
-	return declaration, ok
+func (w *completionWorkspace) importClasses(imp *interfaces.ImportData) analysis.CompletionImportExports {
+	return w.importScope(imp, true)
 }
 
 func (w *completionWorkspace) metadata(root string, read func(string) *interfaces.Metadata) (string, *interfaces.Metadata) {

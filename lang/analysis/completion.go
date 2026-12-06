@@ -65,6 +65,7 @@ type CompletionClassDeclaration struct {
 type CompletionImportExports struct {
 	Variables, Functions, Classes []string
 	ClassDeclarations             map[string]CompletionClassDeclaration
+	Resolved                      bool // the requested import was successfully scoped
 }
 
 // CompletionImportScopeWithClasses also indexes class declarations from the
@@ -77,12 +78,17 @@ func (s *WorkspaceSnapshot) completionImports(ctx context.Context, entry, metada
 	if ctx.Err() != nil {
 		return CompletionImportExports{}
 	}
+	imports := s.imports
+	if imports != nil && len(imports.CheckoutRoots) != 0 {
+		scoped := imports.ForEntry(entry)
+		imports = &scoped
+	}
 	workspace := &workspaceFS{
 		rootPath: s.root,
 		overlays: s.files,
 		blocked:  s.blocked,
 		dirs:     s.dirs,
-		imports:  s.imports,
+		imports:  imports,
 		sources:  make(map[string]*source),
 	}
 	fs := util.NewIOFs(workspace)
@@ -92,7 +98,7 @@ func (s *WorkspaceSnapshot) completionImports(ctx context.Context, entry, metada
 		Base:            filepath.Dir(entry) + "/",
 		Metadata:        &interfaces.Metadata{Main: filepath.Base(entry)},
 		Modules:         filepath.Join(s.root, interfaces.ModuleDirectory) + "/",
-		ResolveImport:   s.imports.resolver(fs),
+		ResolveImport:   imports.resolver(fs),
 		StrInterpolater: interpolate.StrInterpolate,
 		StaticOnly:      true,
 		Logf:            func(string, ...interface{}) {},
@@ -123,7 +129,7 @@ func (s *WorkspaceSnapshot) completionImports(ctx context.Context, entry, metada
 		return CompletionImportExports{}
 	}
 	prog := scoped.(*ast.StmtProg)
-	var exports CompletionImportExports
+	exports := CompletionImportExports{Resolved: true}
 	exports.Variables, exports.Functions, exports.Classes = prog.ImportedNames(alias)
 	if classDocs && len(exports.Classes) > 0 {
 		trace := bindingTrace{fs: fs, sources: workspace.sources}

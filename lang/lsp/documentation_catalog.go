@@ -76,6 +76,7 @@ type docSymbol struct {
 	signatures                      func() []string
 	variableType                    func() string
 	classContract                   func() []docClassParam
+	classParameters                 string
 }
 
 type docResource struct {
@@ -265,6 +266,7 @@ func (m *docModule) addEmbeddedDeclarations(text, source string) {
 	if err != nil {
 		return
 	}
+	var file *docFile
 	for _, stmt := range program.(*ast.StmtProg).Body {
 		s := docDeclarationSymbol(stmt)
 		if s.Name == "" {
@@ -278,10 +280,13 @@ func (m *docModule) addEmbeddedDeclarations(text, source string) {
 				s.variableType = stmt.Type.String
 			}
 		case *ast.StmtClass:
+			if file == nil {
+				file = newDocFile(text, program)
+			}
+			s.classParameters = file.classParameters(stmt)
+			s.Summary = file.classSummary(stmt)
 			if len(stmt.Args) > 0 {
-				s.classContract = sync.OnceValue(func() []docClassParam {
-					return newDocFile(text, program).classContract(stmt)
-				})
+				s.classContract = sync.OnceValue(func() []docClassParam { return file.classContract(stmt) })
 			}
 		}
 		row, _ := stmt.(interfaces.PositionableNode).Pos()

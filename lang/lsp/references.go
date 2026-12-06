@@ -189,6 +189,11 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 	isHover := method == "textDocument/hover"
 	filename := documentPath(uri)
 	documents := hoverDocumentation{format: s.hoverFormat}
+	if isHover {
+		imports := completionWorkspace{ctx: ctx, server: s, entry: filename}
+		defer imports.close()
+		documents.importClasses = imports.importClasses
+	}
 	if filename == "" {
 		if isHover && open {
 			if offset, ok := offsetAt(doc.text, pos); ok {
@@ -198,6 +203,7 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 				if checked != nil {
 					ref, _ = checked.Lookup(untitled, offset)
 				}
+				documents.untitledURI = uri
 				return documents.hover(doc.text, offset, checked, untitled, ref), nil
 			}
 		}
@@ -215,11 +221,6 @@ func (s *server) reference(ctx context.Context, method, uri string, pos position
 	var importQuery *workspaceImportQuery
 	if isHover || method == "textDocument/definition" {
 		importQuery = &workspaceImportQuery{source: filename, position: pos, hover: isHover}
-	}
-	if isHover {
-		imports := completionWorkspace{ctx: ctx, server: s, entry: filename}
-		defer imports.close()
-		documents.importClass = imports.importClass
 	}
 	if len(s.roots) != 0 || s.modulePath != "" {
 		workspace := s.workspace.discover(ctx, s.roots, s.modulePath, snapshot.files, snapshot.ambiguous, filename, s.sharedModuleSource(filename), importQuery)
@@ -339,6 +340,11 @@ func workspaceReference(ctx context.Context, workspace *workspaceDiscovery, meth
 		} else {
 			var ref analysis.Reference
 			ref, ok = result.Lookup(filename, offset)
+			if isHover && !ok && offset > 0 {
+				// Documentation includes the end of a written name. Resolve
+				// it consistently across callers before picking any source.
+				ref, ok = result.Lookup(filename, offset-1)
+			}
 			current = ref.Declaration
 			if ok {
 				if indexed && (registry != ref.Registry || embedded != ref.Embedded) {
@@ -374,7 +380,9 @@ func workspaceReference(ctx context.Context, workspace *workspaceDiscovery, meth
 		if typeConflict {
 			typ = "" // different callers inferred different types
 		}
-		return documents.hover(text, offset, checked, filename, analysis.Reference{Declaration: target, Type: typ})
+		return documents.hover(text, offset, checked, filename, analysis.Reference{
+			Declaration: target, Type: typ, Registry: registry, Embedded: embedded,
+		})
 	}
 	if target.Path == "" {
 		if !isReferences {

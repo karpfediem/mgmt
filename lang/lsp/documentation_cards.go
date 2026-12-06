@@ -232,7 +232,7 @@ func (m *docModule) card(format, kind, alias, summary, source string) *hoverCard
 
 func catalogSymbolDefinition(written string, symbol *docSymbol) string {
 	if symbol.Kind == "class" {
-		return "class " + written
+		return "class " + written + symbol.classParameters
 	}
 	if symbol.Kind != "function" {
 		return written

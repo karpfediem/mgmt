@@ -30,6 +30,7 @@
 package lsp
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/purpleidea/mgmt/lang/analysis"
@@ -49,11 +50,12 @@ type docClassParam struct {
 	fields []docContractField
 }
 
-type docImportClass func(*interfaces.ImportData, string) (analysis.CompletionClassDeclaration, bool)
+type docImportClasses func(*interfaces.ImportData) analysis.CompletionImportExports
 
 type hoverDocumentation struct {
-	format      string
-	importClass docImportClass
+	format        string
+	importClasses docImportClasses
+	untitledURI   string
 }
 
 func (d hoverDocumentation) hover(text string, offset int, checked *analysis.Result, filename string, ref analysis.Reference) any {
@@ -61,16 +63,24 @@ func (d hoverDocumentation) hover(text string, offset int, checked *analysis.Res
 	if format == "" {
 		format = hoverMarkdown
 	}
-	canHaveContract := strings.Contains(text, "class") || strings.Contains(text, "include")
-	if ref.Declaration.Path == "" || canHaveContract {
+	canHaveClass := strings.Contains(text, "class") || strings.Contains(text, "include")
+	if ref.Declaration.Path == "" || canHaveClass {
 		if file := parseDocFile(text, offset); file != nil {
 			target := file.targetAt(offset, checked, filename, true)
 			if card := target.card(format); card != nil {
 				return card.result(text, target.docSpan)
 			}
-			if canHaveContract {
-				if card, span := file.classHover(offset, checked, filename, format, ref, d.importClass); card != nil {
-					return card.result(text, span)
+			if canHaveClass {
+				source := filename
+				if d.untitledURI != "" {
+					source = d.untitledURI
+				}
+				card, span := file.classHover(offset, checked, filename, source, format, ref, d.importClasses)
+				if span != (docSpan{}) {
+					if card != nil {
+						return card.result(text, span)
+					}
+					return nil // don't substitute another kind of documentation for an unresolved include
 				}
 			}
 		}
@@ -81,7 +91,8 @@ func (d hoverDocumentation) hover(text string, offset int, checked *analysis.Res
 	return nil
 }
 
-func (f *docFile) classHover(offset int, checked *analysis.Result, filename, format string, ref analysis.Reference, importClass docImportClass) (*hoverCard, docSpan) {
+func (f *docFile) classHover(offset int, checked *analysis.Result, filename, source, format string, ref analysis.Reference, importClasses docImportClasses) (*hoverCard, docSpan) {
+	var declaration *ast.StmtClass
 	var fieldClass *ast.StmtClass
 	var fieldArg *interfaces.Arg
 	var name string
@@ -97,6 +108,12 @@ func (f *docFile) classHover(offset int, checked *analysis.Result, filename, for
 				include, span, name = true, at, node.Name
 			}
 		case *ast.StmtClass:
+			if node.NameTextarea != nil {
+				if at := f.span(node.NameTextarea); at.touches(offset) {
+					declaration, span = node, at
+					break
+				}
+			}
 			for _, arg := range node.Args {
 				if at := f.variableName(f.start(arg), arg.Name); at.touches(offset) {
 					fieldClass, fieldArg, span = node, arg, at
@@ -110,34 +127,34 @@ func (f *docFile) classHover(offset int, checked *analysis.Result, filename, for
 		}
 		return nil
 	})
+	if declaration != nil {
+		card := f.classCard(declaration, declaration.Name, source, format)
+		for _, param := range f.classContract(declaration) {
+			if len(param.fields) > 0 {
+				card.inferredFields(" for $"+param.arg.Name, param.fields)
+			}
+		}
+		return card, span
+	}
 	if include {
-		if ref.Declaration.Path == "" && checked != nil {
-			ref, _ = checked.Lookup(filename, span.start)
-		}
-		if ref.Embedded && ref.Registry != "" {
-			module, member, _ := strings.Cut(ref.Registry, interfaces.ModuleSep)
-			target := nativeCatalog().module(module).member(member, "class", name)
-			return target.card(format), span
-		}
-		sourceFile, class := f, (*ast.StmtClass)(nil)
-		if ref.Declaration.Path != "" {
-			if ref.Declaration.Path != filename {
-				text, ok := checked.Source(ref.Declaration.Path)
-				if !ok {
-					return nil, docSpan{}
+		if checked != nil {
+			// A known occurrence with no unique declaration isn't an invitation
+			// to guess a binding. Only use syntax if this include wasn't scoped.
+			if binding, found := checked.Lookup(filename, span.start); found {
+				if binding.Embedded && binding.Registry != "" {
+					module, member, _ := strings.Cut(binding.Registry, interfaces.ModuleSep)
+					return nativeCatalog().module(module).member(member, "class", name).card(format), span
 				}
-				sourceFile = parseDocFile(text, ref.Declaration.Start)
+				if binding.Declaration.Path == filename {
+					return f.classIncludeAt(binding.Declaration.Start, name, source, format), span
+				}
+				if text, ok := checked.Source(binding.Declaration.Path); ok {
+					return importedClassCard(text, binding.Declaration, name, format), span
+				}
+				return nil, span
 			}
-			if sourceFile != nil {
-				class = sourceFile.classAtDeclaration(ref.Declaration.Start)
-			}
-		} else {
-			sourceFile, class = f.uncheckedIncludeClass(name, span.start, importClass)
 		}
-		if class == nil {
-			return nil, docSpan{}
-		}
-		return sourceFile.includeCard(class, name, format), span
+		return f.uncheckedIncludeCard(name, span.start, source, format, importClasses), span
 	}
 	if fieldArg == nil && name != "" {
 		fieldClass, fieldArg = f.classParameterAt(name, span.start)
@@ -169,62 +186,164 @@ func (f *docFile) classAtDeclaration(offset int) *ast.StmtClass {
 	return result
 }
 
-// Resolve a contract even if the arguments prevented a fully scoped program.
-// The fallback uses the native import compiler and its guarded class source,
-// never a filename or declaration guessed from the written qualifier.
-func (f *docFile) uncheckedIncludeClass(name string, offset int, importClass docImportClass) (*docFile, *ast.StmtClass) {
-	var file *docFile
-	var class *ast.StmtClass
+// Resolve an unscoped include, e.g. in an uninstantiated class or after an
+// unrelated error. Only read an imported declaration from the guarded compiler
+// snapshot, and never fall through a potentially shadowing binding.
+func (f *docFile) uncheckedIncludeCard(name string, offset int, filename, format string, importClasses docImportClasses) *hoverCard {
+	var local *ast.StmtClass
+	var imported analysis.CompletionClassDeclaration
+	var embedded docTarget
 	alias, member, qualified := strings.Cut(name, interfaces.ModuleSep)
 	f.eachScopeAt(offset, func(scope docScope) bool {
 		if scope.program == nil {
 			return true
 		}
+		var direct *ast.StmtClass
 		for _, stmt := range scope.program.Body {
-			var source *docFile
-			var candidate *ast.StmtClass
 			switch stmt := stmt.(type) {
 			case *ast.StmtClass:
 				if stmt.Name == name {
-					source, candidate = f, stmt
+					if direct != nil {
+						return false
+					}
+					direct = stmt
 				}
 			case *ast.StmtInclude:
 				if qualified && stmt.Alias == alias {
-					// This alias depends on a scoped include instance.
-					file, class = nil, nil
-					return false
+					return false // the alias depends on a scoped include instance
 				}
-			case *ast.StmtImport:
-				info, importedAlias := docImport(stmt)
-				if info == nil || importedAlias != interfaces.BareSymbol && !(qualified && importedAlias == alias) {
-					continue
-				}
-				if importClass == nil {
-					file, class = nil, nil
-					return false
-				}
-				targetName := member
-				if importedAlias == interfaces.BareSymbol {
-					targetName = name
-				}
-				if declaration, ok := importClass(info, targetName); ok {
-					source = parseDocFile(declaration.Text, declaration.Span.Start)
-					if source != nil {
-						candidate = source.classAtDeclaration(declaration.Span.Start)
-					}
-				}
-			}
-			if candidate != nil {
-				if class != nil {
-					file, class = nil, nil
-					return false
-				}
-				file, class = source, candidate
 			}
 		}
-		return class == nil
+		if direct != nil {
+			local = direct // a local declaration takes precedence over a bare import
+			return false
+		}
+		var namedImport, found bool
+		var declaration analysis.CompletionClassDeclaration
+		var target docTarget
+		for _, stmt := range scope.program.Body {
+			stmt, ok := stmt.(*ast.StmtImport)
+			if !ok {
+				continue
+			}
+			info, importedAlias := docImport(stmt)
+			if info == nil {
+				importedAlias = stmt.Alias
+			}
+			targetName := name
+			if qualified && importedAlias == alias {
+				if namedImport {
+					return false // duplicate import aliases are invalid in this scope
+				}
+				namedImport, targetName = true, member
+			} else if importedAlias != interfaces.BareSymbol {
+				continue
+			}
+			if info == nil || importClasses == nil {
+				return false
+			}
+			exports := importClasses(info)
+			if !exports.Resolved {
+				return false
+			}
+			candidate, hasSource := exports.ClassDeclarations[targetName]
+			if !hasSource && !slices.Contains(exports.Classes, targetName) {
+				continue // the outer scope can still supply this particular member
+			}
+			if found {
+				return false
+			}
+			found = true
+			declaration = candidate
+			if declaration.Span.Path == "" && info.IsSystem {
+				target = nativeCatalog().module(info.Name).member(targetName, "class", name)
+			}
+		}
+		if found {
+			imported, embedded = declaration, target
+		}
+		return !found
 	}, nil)
-	return file, class
+	if local != nil {
+		return f.classIncludeCard(local, name, filename, format)
+	}
+	if imported.Span.Path != "" {
+		return importedClassCard(imported.Text, imported.Span, name, format)
+	}
+	return embedded.card(format)
+}
+
+func importedClassCard(text string, declaration analysis.Span, name, format string) *hoverCard {
+	if file := parseDocFile(text, declaration.Start); file != nil {
+		return file.classIncludeAt(declaration.Start, name, declaration.Path, format)
+	}
+	return nil
+}
+
+func (f *docFile) classIncludeAt(offset int, name, filename, format string) *hoverCard {
+	if class := f.classAtDeclaration(offset); class != nil {
+		return f.classIncludeCard(class, name, filename, format)
+	}
+	return nil
+}
+
+func (f *docFile) classIncludeCard(class *ast.StmtClass, name, filename, format string) *hoverCard {
+	if card := f.includeCard(class, name, format); card != nil {
+		return card
+	}
+	return f.classCard(class, name, filename, format)
+}
+
+func (f *docFile) classCard(class *ast.StmtClass, name, filename, format string) *hoverCard {
+	card := newHoverCard(format, "class "+name+f.classParameters(class), f.classSummary(class))
+	card.metadata("Kind", "Class", false)
+	row, _ := class.Pos()
+	card.source(filename, row+1)
+	return card
+}
+
+// Use the original parameter spelling, not inferred argument or call types.
+func (f *docFile) classParameters(class *ast.StmtClass) string {
+	end := f.start(class.Body.(*ast.StmtProg))
+	if start := f.span(class.NameTextarea).end; start >= 0 && end >= start {
+		return strings.TrimSpace(f.text[start:end])
+	}
+	return ""
+}
+
+func (f *docFile) classSummary(class *ast.StmtClass) string {
+	row, _ := class.Pos()
+	if row > 0 && strings.TrimSpace(f.text[f.lines[row]:f.start(class)]) == "" {
+		first := row
+		for first > 0 {
+			line := strings.TrimSpace(f.text[f.lines[first-1]:f.lines[first]])
+			if !strings.HasPrefix(line, "#") {
+				break
+			}
+			first--
+		}
+		var summary strings.Builder
+		for i := first; i < row; i++ {
+			line := strings.TrimLeft(f.text[f.lines[i]:f.lines[i+1]], " \t")
+			line = strings.TrimPrefix(strings.TrimRight(line, "\r\n"), "#")
+			if i > first {
+				summary.WriteByte('\n')
+			}
+			summary.WriteString(strings.TrimPrefix(line, " "))
+		}
+		if text := strings.TrimSpace(summary.String()); text != "" {
+			return text
+		}
+	}
+	// A comment immediately after the opening brace documents the class
+	// header, but a comment after a body statement belongs to that statement.
+	if start := f.start(class.Body.(*ast.StmtProg)); start >= 0 && start < len(f.text) {
+		line, _, _ := strings.Cut(f.text[start+1:], "\n")
+		if comment, ok := strings.CutPrefix(strings.TrimSpace(line), "#"); ok {
+			return strings.TrimSpace(comment)
+		}
+	}
+	return ""
 }
 
 func (f *docFile) classParameterAt(name string, offset int) (*ast.StmtClass, *interfaces.Arg) {
