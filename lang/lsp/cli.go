@@ -39,6 +39,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"golang.org/x/sys/unix"
 )
@@ -83,7 +84,7 @@ func CompleteCLI(ctx context.Context, uri, rootPath string, line, character int,
 }
 
 // ValidateCLI reports the editor diagnostics for path without running the
-// program. Its boolean result indicates whether any diagnostics were emitted.
+// program. Its boolean result indicates whether any errors were emitted.
 func ValidateCLI(ctx context.Context, path, rootPath string, jsonOutput bool, out io.Writer) (bool, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
@@ -108,7 +109,7 @@ func ValidateCLI(ctx context.Context, path, rootPath string, jsonOutput bool, ou
 	if err := writeCLIDiagnostics(out, diagnostics, jsonOutput); err != nil {
 		return false, fmt.Errorf("write stdout: %w", err)
 	}
-	return len(diagnostics) > 0, nil
+	return slices.ContainsFunc(diagnostics, func(d diagnostic) bool { return d.Severity == 1 }), nil
 }
 
 func newCLIServer(rootPath string) (*server, error) {

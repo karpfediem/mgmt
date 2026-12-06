@@ -143,8 +143,8 @@ func (obj *LSPArgs) Run(ctx context.Context, data *cliUtil.Data) (bool, error) {
 		if !ok {
 			return true, fmt.Errorf("the lang frontend does not provide LSP validation")
 		}
-		hasDiagnostics, err := validator.ValidateLSP(ctx, cmd.File, cmd.RootPath, cmd.Format == "json", os.Stdout)
-		if err == nil && hasDiagnostics {
+		hasErrors, err := validator.ValidateLSP(ctx, cmd.File, cmd.RootPath, cmd.Format == "json", os.Stdout)
+		if err == nil && hasErrors {
 			err = errLSPDiagnostics
 		}
 		return true, err

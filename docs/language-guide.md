@@ -29,9 +29,10 @@ is a type error if `service` takes a `bool`; changing the argument to `true`
 clears the diagnostic. An error in a local dependency is also reported at the
 import. Open buffers take precedence over saved files.
 
-The server can report a graph error that is already certain, such as a
-division by a constant zero in a value the program needs. It does not start
-the reactive engine or apply resources. A clean editor buffer is not a
+After the compiler accepts a program, the server can warn about a proven
+runtime failure, such as a division by zero in a value the program needs.
+It does not start the reactive engine or apply resources. A warning does
+not make the program fail static validation; a clean buffer does not
 guarantee that the program will succeed at runtime.
 
 Go to Definition and Find All References use the compiler's bindings for
@@ -109,7 +110,7 @@ missing remote dependencies so an editor can offer a separate, user-confirmed
 download; opening a file does not authorize network access.
 
 For CI, `mgmt lsp validate --format json --root-path /path/to/project file.mcl`
-prints editor diagnostics and exits nonzero when it reports any. Omit
+prints editor diagnostics and exits nonzero for errors, not for warnings alone. Omit
 `--format json` for human-readable output. This is separate from
 `mgmt check lang`. For one completion request, pipe the current buffer to
 `mgmt lsp complete --uri file:///path/to/file.mcl --line 0 --character 0`;

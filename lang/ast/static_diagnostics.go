@@ -44,13 +44,14 @@ import (
 	unificationUtil "github.com/purpleidea/mgmt/lang/unification/util"
 )
 
-// CheckStaticTypes checks declarations in a scoped, unified static program.
-// The normal compiler infers bindings on demand. Here, we can still reject a
-// known type that contradicts an explicit declaration, and advise about fields
-// a class would require if its currently unused bindings were used.
+// CheckStaticTypes advises about type constraints the compiler did not need
+// to check in a successfully unified program: unused declarations that
+// contradict their explicit type and fields a class would require if its
+// unused bindings were used. A traversal failure is returned separately.
 func CheckStaticTypes(ctx context.Context, program interfaces.Stmt) ([]error, error) {
 	var byBinding map[interfaces.Expr]*includeArgument
 	var arguments []*includeArgument
+	var warnings []error
 	annotations := annotationInference{ctx: ctx}
 	if err := program.Apply(func(node interfaces.Node) error {
 		if err := ctx.Err(); err != nil {
@@ -66,8 +67,11 @@ func CheckStaticTypes(ctx context.Context, program interfaces.Stmt) ([]error, er
 				if !ok || bind.Type == nil {
 					continue
 				}
-				if err := annotations.check(bind, x.scope.Variables[bind.Ident]); err != nil {
-					return err
+				if warning := annotations.check(bind, x.scope.Variables[bind.Ident]); warning != nil {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					warnings = append(warnings, warning)
 				}
 			}
 		case *StmtInclude:
@@ -91,8 +95,11 @@ func CheckStaticTypes(ctx context.Context, program interfaces.Stmt) ([]error, er
 			}
 		}
 		return nil
-	}); err != nil || len(arguments) == 0 {
+	}); err != nil {
 		return nil, err
+	}
+	if len(arguments) == 0 {
+		return warnings, nil
 	}
 
 	if err := program.Apply(func(node interfaces.Node) error {
@@ -107,7 +114,6 @@ func CheckStaticTypes(ctx context.Context, program interfaces.Stmt) ([]error, er
 	}); err != nil {
 		return nil, err
 	}
-	var warnings []error
 	for _, arg := range arguments {
 		if len(arg.fields) == 0 {
 			continue

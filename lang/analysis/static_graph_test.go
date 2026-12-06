@@ -142,7 +142,7 @@ print [fmt.printf("%f", $value)] {}`,
 			entry := filepath.Join(dir, "main.mcl")
 			files := map[string]string{entry: tc.text}
 			diagnostics := analysis.NewWorkspaceSnapshot(dir, files, nil).Diagnostics(context.Background(), entry)
-			diagnostic := requireStaticGraphError(t, diagnostics, tc.message)
+			diagnostic := requireStaticGraphWarning(t, diagnostics, tc.message)
 			if tc.source != "" {
 				start := strings.Index(tc.text, tc.source)
 				want := analysis.Span{Path: entry, Start: start, End: start + len(tc.source)}
@@ -202,10 +202,8 @@ print [fmt.printf("%f", guarded(42/0))] {}`},
 			dir := t.TempDir()
 			entry := filepath.Join(dir, "main.mcl")
 			files := map[string]string{entry: "import \"fmt\"\n" + tc.text}
-			for _, diagnostic := range analysis.NewWorkspaceSnapshot(dir, files, nil).Diagnostics(context.Background(), entry) {
-				if !diagnostic.Warning {
-					t.Errorf("unexpected diagnostic: %+v", diagnostic)
-				}
+			if diagnostics := analysis.NewWorkspaceSnapshot(dir, files, nil).Diagnostics(context.Background(), entry); len(diagnostics) != 0 {
+				t.Errorf("unexpected diagnostics: %+v", diagnostics)
 			}
 		})
 	}
@@ -214,18 +212,29 @@ print [fmt.printf("%f", guarded(42/0))] {}`},
 func TestStaticGraphImportedSourceSpan(t *testing.T) {
 	dir := t.TempDir()
 	entry := filepath.Join(dir, "main.mcl")
-	dep := filepath.Join(dir, "dep.mcl")
-	const text = `import "fmt"
-import "dep.mcl" as dep
-print [fmt.printf("%f", $dep.result)] {}`
 	const depText = "$result = 42/0"
-	files := map[string]string{entry: text, dep: depText}
-	diagnostics := analysis.NewWorkspaceSnapshot(dir, files, nil).Diagnostics(context.Background(), entry)
-	diagnostic := requireStaticGraphError(t, diagnostics, "divide by zero")
-	start := strings.Index(depText, "42/0")
-	want := analysis.Span{Path: dep, Start: start, End: start + len("42/0")}
-	if diagnostic.Span != want || len(diagnostic.ImportSpans) != 1 || diagnostic.ImportSpans[0].Path != entry {
-		t.Fatalf("diagnostic did not retain the imported origin and import site: got %+v, want origin %+v", diagnostic, want)
+	for _, tc := range []struct {
+		name, path, source string
+	}{
+		{"file", "dep.mcl", "dep.mcl"},
+		{"module directory", "dep/", "dep/src/export.mcl"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			importStmt := `import "` + tc.path + `" as dep`
+			text := "import \"fmt\"\n" + importStmt + "\n" + `print [fmt.printf("%f", $dep.result)] {}`
+			dep := filepath.Join(dir, tc.source)
+			files := map[string]string{entry: text, dep: depText}
+			if tc.path == "dep/" {
+				files[filepath.Join(dir, "dep", "metadata.yaml")] = "main: src/export.mcl\n"
+			}
+			diagnostics := analysis.NewWorkspaceSnapshot(dir, files, nil).Diagnostics(context.Background(), entry)
+			diagnostic := requireStaticGraphWarning(t, diagnostics, "divide by zero")
+			want := diagnosticSpan(dep, depText, "42/0")
+			anchor := diagnosticSpan(entry, text, importStmt)
+			if diagnostic.Span != want || len(diagnostic.ImportSpans) != 1 || diagnostic.ImportSpans[0] != anchor {
+				t.Fatalf("diagnostic = %+v, want origin %+v and import site %+v", diagnostic, want, anchor)
+			}
+		})
 	}
 }
 
@@ -255,29 +264,21 @@ func TestStaticGraphLookupMessagesStayCompact(t *testing.T) {
 				text := source + expression + "\nprint [$value] {}"
 				return analysis.NewWorkspaceSnapshot(dir, map[string]string{entry: text}, nil).Diagnostics(context.Background(), entry)
 			}
-			got := requireStaticGraphError(t, diagnose(""), tc.want)
+			got := requireStaticGraphWarning(t, diagnose(""), tc.want)
 			if got.Message != tc.want {
 				t.Errorf("lookup failure = %q, want %q", got.Message, tc.want)
 			}
-			for _, diagnostic := range diagnose(` <|> "fallback"`) {
-				if !diagnostic.Warning {
-					t.Errorf("lookup failure should be recoverable: %+v", diagnostic)
-				}
+			if diagnostics := diagnose(` <|> "fallback"`); len(diagnostics) != 0 {
+				t.Errorf("caught lookup should not produce diagnostics: %+v", diagnostics)
 			}
 		})
 	}
 }
 
-func requireStaticGraphError(t *testing.T, diagnostics []analysis.Diagnostic, message string) analysis.Diagnostic {
+func requireStaticGraphWarning(t *testing.T, diagnostics []analysis.Diagnostic, message string) analysis.Diagnostic {
 	t.Helper()
-	for _, diagnostic := range diagnostics {
-		if !diagnostic.Warning {
-			if !strings.Contains(diagnostic.Message, message) {
-				t.Fatalf("diagnostic = %+v, want an error containing %q", diagnostic, message)
-			}
-			return diagnostic
-		}
+	if len(diagnostics) != 1 || !diagnostics[0].Warning || !strings.Contains(diagnostics[0].Message, message) {
+		t.Fatalf("diagnostics = %+v, want one warning containing %q", diagnostics, message)
 	}
-	t.Fatalf("diagnostics = %+v, want an error containing %q", diagnostics, message)
-	return analysis.Diagnostic{}
+	return diagnostics[0]
 }

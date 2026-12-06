@@ -232,6 +232,31 @@ func TestLSPCLI(t *testing.T) {
 			t.Fatalf("want text diagnostic %q and no stderr: stdout %q, stderr %q", wantText, stdout, stderr)
 		}
 	})
+	t.Run("advisory diagnostics do not fail validation", func(t *testing.T) {
+		const text = "import \"fmt\"\n$result = 42/0\nprint [fmt.printf(\"%f\", $result)] {}\n"
+		path := filepath.Join(root, "prediction.mcl")
+		writeLSPCLIFile(t, path, text)
+		stdout, stderr := run(t, 0, "", "", "validate", "--format=json", path)
+		var diags []struct {
+			Severity        int
+			Source, Message string
+		}
+		if err := json.Unmarshal([]byte(stdout), &diags); err != nil || len(diags) != 1 || diags[0].Severity != 2 || diags[0].Source != "mgmt" || !strings.Contains(diags[0].Message, "divide by zero") || stderr != "" {
+			t.Fatalf("want one JSON warning and no stderr: %v, stdout %q, stderr %q", err, stdout, stderr)
+		}
+		stdout, stderr = run(t, 0, "", "", "validate", path)
+		const wantText = "2:11-2:15\twarning\tmgmt\t"
+		if !strings.HasPrefix(stdout, wantText) || !strings.Contains(stdout, "divide by zero") || stderr != "" {
+			t.Fatalf("want text warning at the division and no stderr: stdout %q, stderr %q", stdout, stderr)
+		}
+
+		// The possible runtime problem must not mask a real compiler error.
+		writeLSPCLIFile(t, path, text+"print \"invalid\" { msg => $result, }\n")
+		stdout, stderr = run(t, 1, "", "", "validate", "--format=json", path)
+		if err := json.Unmarshal([]byte(stdout), &diags); err != nil || len(diags) != 1 || diags[0].Severity != 1 || !strings.Contains(diags[0].Message, "type error") || stderr != "" {
+			t.Fatalf("want only the JSON compiler error and no stderr: %v, stdout %q, stderr %q", err, stdout, stderr)
+		}
+	})
 
 	t.Run("invalid input", func(t *testing.T) {
 		for _, tc := range []struct {

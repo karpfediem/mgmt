@@ -45,22 +45,24 @@ func TestServeCompilerDiagnostics(t *testing.T) {
 		name     string
 		text     string
 		line     int
+		severity int
 		messages []string
 	}{
 		// The conflicting annotation is diagnosed when the typed binding is used.
-		{"declaration type", "$number = 42\n$value str = $number\nprint \"result\" { msg => $value, }\n", 2, []string{"type error", "str", "int"}},
-		{"undefined reference", "$value = $not_defined\n", 0, []string{"$not_defined", "does not exist in this scope"}},
-		{"include arity", "class component($first str, $second bool) {}\ninclude component(\"one\")\n", 1, []string{"component", "expected 2 args but got 1"}},
-		{"include type", "class component($enabled bool) {}\n\ninclude component(\"nope\")\n", 2, []string{"type error", "bool", "str"}},
-		{"typed call", "func enabled($flag bool) bool { $flag }\n\nif enabled(42) {\n  print \"enabled\" {}\n}\n", 2, []string{"type error", "bool", "int"}},
-		{"static division by zero", "$result = 42 / 0\nif $result == 2.0 {\n  print \"result\" {}\n}\n", 0, []string{"divide by zero"}},
+		{"declaration type", "$number = 42\n$value str = $number\nprint \"result\" { msg => $value, }\n", 2, 1, []string{"type error", "str", "int"}},
+		{"unused declaration type", "$number = 42\n$value str = $number\n", 1, 2, []string{"declared as str"}},
+		{"undefined reference", "$value = $not_defined\n", 0, 1, []string{"$not_defined", "does not exist in this scope"}},
+		{"include arity", "class component($first str, $second bool) {}\ninclude component(\"one\")\n", 1, 1, []string{"component", "expected 2 args but got 1"}},
+		{"include type", "class component($enabled bool) {}\n\ninclude component(\"nope\")\n", 2, 1, []string{"type error", "bool", "str"}},
+		{"typed call", "func enabled($flag bool) bool { $flag }\n\nif enabled(42) {\n  print \"enabled\" {}\n}\n", 2, 1, []string{"type error", "bool", "int"}},
+		{"static division by zero", "$result = 42 / 0\nif $result == 2.0 {\n  print \"result\" {}\n}\n", 0, 2, []string{"divide by zero"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newWorkspaceFixture(t)
 			uri := workspaceTestURI(f.main)
 			send, receive := compilerDiagnosticSession(t, f.root)
 			send(t, openReferenceDocument(uri, 12, tc.text))
-			d := expectCompilerDiagnostic(t, receive(t), uri, "12", tc.messages...)
+			d := expectDiagnosticSeverity(t, receive(t), uri, "12", tc.severity, tc.messages...)
 			if d.Range.Start.Line != tc.line || d.Range == (sourceRange{}) {
 				t.Fatalf("diagnostic did not point to source line %d: %+v", tc.line, d)
 			}
@@ -168,9 +170,14 @@ func compilerDiagnosticSession(t *testing.T, root string) (func(*testing.T, stri
 
 func expectCompilerDiagnostic(t *testing.T, reply testReply, uri, version string, messages ...string) diagnostic {
 	t.Helper()
+	return expectDiagnosticSeverity(t, reply, uri, version, 1, messages...)
+}
+
+func expectDiagnosticSeverity(t *testing.T, reply testReply, uri, version string, severity int, messages ...string) diagnostic {
+	t.Helper()
 	diagnostics := checkDiagnostics(t, reply, uri, version)
-	if len(diagnostics) != 1 || diagnostics[0].Source != "mgmt" || diagnostics[0].Severity != 1 {
-		t.Fatalf("expected one mgmt error diagnostic, got %+v", diagnostics)
+	if len(diagnostics) != 1 || diagnostics[0].Source != "mgmt" || diagnostics[0].Severity != severity {
+		t.Fatalf("expected one mgmt diagnostic of severity %d, got %+v", severity, diagnostics)
 	}
 	for _, message := range messages {
 		if !strings.Contains(diagnostics[0].Message, message) {

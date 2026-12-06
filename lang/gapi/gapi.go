@@ -113,6 +113,7 @@ func (obj *GAPI) CompleteLSP(ctx context.Context, uri, rootPath string, line, ch
 }
 
 // ValidateLSP reports one-shot editor diagnostics through the lang frontend.
+// The boolean reports whether there was an error diagnostic, not just warnings.
 func (obj *GAPI) ValidateLSP(ctx context.Context, path, rootPath string, jsonOutput bool, out io.Writer) (bool, error) {
 	return lsp.ValidateCLI(ctx, path, rootPath, jsonOutput, out)
 }

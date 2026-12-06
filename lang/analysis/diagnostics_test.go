@@ -49,16 +49,17 @@ func diagnosticSpan(path, text, part string) analysis.Span {
 func TestDiagnosticsCompilerLocations(t *testing.T) {
 	tests := []struct {
 		name, text, part, message string
+		warning                   bool
 	}{
-		{"syntax and UTF-8", `print "🦊" {} §`, "§", "unrecognized"},
-		{"scope and UTF-8", `print ["🦊", $absent] {}`, "$absent", "does not exist in this scope"},
-		{"missing import", "# comment\nimport \"no.mcl\" as nope", `import "no.mcl" as nope`, "local import"},
-		{"literal type annotation", `$enabled bool = 1`, "1", "int != bool"},
-		{"unused declaration type", "$value = 1\n$enabled bool = $value", "$value", "declared as bool"},
-		{"unused list shape", `$bad str = [1]`, "[1]", "type error"},
-		{"call argument type", "func label($value int) str { \"ok\" }\nprint label(\"bad\") {}", `label("bad")`, "type error"},
-		{"include arity", "class cell($arg str) {}\ninclude cell()", "include cell()", "expected 1 args but got 0"},
-		{"include argument type", "class cell($arg str) {}\ninclude cell(\n42,\n)", "42", "type error"},
+		{"syntax and UTF-8", `print "🦊" {} §`, "§", "unrecognized", false},
+		{"scope and UTF-8", `print ["🦊", $absent] {}`, "$absent", "does not exist in this scope", false},
+		{"missing import", "# comment\nimport \"no.mcl\" as nope", `import "no.mcl" as nope`, "local import", false},
+		{"literal type annotation", `$enabled bool = 1`, "1", "int != bool", false},
+		{"unused declaration type", "$value = 1\n$enabled bool = $value", "$value", "declared as bool", true},
+		{"unused list shape", `$bad str = [1]`, "[1]", "declared as str", true},
+		{"call argument type", "func label($value int) str { \"ok\" }\nprint label(\"bad\") {}", `label("bad")`, "type error", false},
+		{"include arity", "class cell($arg str) {}\ninclude cell()", "include cell()", "expected 1 args but got 0", false},
+		{"include argument type", "class cell($arg str) {}\ninclude cell(\n42,\n)", "42", "type error", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -67,8 +68,8 @@ func TestDiagnosticsCompilerLocations(t *testing.T) {
 			// When a token occurs in the declaration and its use, select the use.
 			start := strings.LastIndex(tt.text, tt.part)
 			want := analysis.Span{Path: entry, Start: start, End: start + len(tt.part)}
-			if len(got) != 1 || got[0].Span != want || got[0].Warning || !strings.Contains(got[0].Message, tt.message) {
-				t.Fatalf("Diagnostics = %+v, want error %q at %+v", got, tt.message, want)
+			if len(got) != 1 || got[0].Span != want || got[0].Warning != tt.warning || !strings.Contains(got[0].Message, tt.message) {
+				t.Fatalf("Diagnostics = %+v, want %q at %+v (warning: %t)", got, tt.message, want, tt.warning)
 			}
 		})
 	}
@@ -98,8 +99,8 @@ func TestDiagnosticsDeclarationConstraints(t *testing.T) {
 	diagnostics := snapshot.Diagnostics(ctx, entry)
 	start := strings.LastIndex(bad, "$v24")
 	want := analysis.Span{Path: entry, Start: start, End: start + len("$v24")}
-	if len(diagnostics) != 1 || diagnostics[0].Span != want || diagnostics[0].Warning || !strings.Contains(diagnostics[0].Message, "declared as str") {
-		t.Fatalf("Diagnostics = %+v, want the alias type error at %+v", diagnostics, want)
+	if len(diagnostics) != 1 || diagnostics[0].Span != want || !diagnostics[0].Warning || !strings.Contains(diagnostics[0].Message, "declared as str") {
+		t.Fatalf("Diagnostics = %+v, want the alias type warning at %+v", diagnostics, want)
 	}
 }
 
@@ -131,7 +132,7 @@ func TestDiagnosticsImportedSnapshotLocations(t *testing.T) {
 			want := diagnosticSpan(leaf, tt.leafText, tt.part)
 			// The resource type invariant can select the field or the value;
 			// either must stay within the offending imported field.
-			if len(got) != 1 || got[0].Span.Path != want.Path || got[0].Span.Start < want.Start || got[0].Span.End > want.End || got[0].Span.End <= got[0].Span.Start || !strings.Contains(got[0].Message, tt.message) {
+			if len(got) != 1 || got[0].Warning || got[0].Span.Path != want.Path || got[0].Span.Start < want.Start || got[0].Span.End > want.End || got[0].Span.End <= got[0].Span.Start || !strings.Contains(got[0].Message, tt.message) {
 				t.Fatalf("Diagnostics = %+v, want error %q in %+v", got, tt.message, want)
 			}
 			anchors := []analysis.Span{diagnosticSpan(entry, text, mainImport), diagnosticSpan(middle, middleText, middleImport)}
@@ -194,6 +195,15 @@ include cell(` + arg + ")", "", false},
 	}
 }
 
+func TestDiagnosticsRecoveryStillChecksTypes(t *testing.T) {
+	// The fallback will never run, but its type must still match the primary.
+	const text = `print ["valid" <|> 42] {}`
+	workspace := analysis.NewWorkspaceSnapshot("/snapshot", map[string]string{entry: text}, nil)
+	if got := workspace.Diagnostics(t.Context(), entry); len(got) != 1 || got[0].Warning || !strings.Contains(got[0].Message, "type error") {
+		t.Fatalf("Diagnostics = %+v, want a type error in the unused fallback", got)
+	}
+}
+
 func TestDiagnosticsDoesNotSpeculateCalls(t *testing.T) {
 	// The inner printf would evaluate to "%d" and make the outer call reject
 	// the string argument if the compiler were to call it during analysis.
@@ -205,7 +215,7 @@ print [fmt.printf(fmt.printf("%s", "%d"), "not an int")] {}`
 	}
 	literal := strings.Replace(text, `fmt.printf("%s", "%d")`, `"%d"`, 1)
 	workspace = analysis.NewWorkspaceSnapshot("/snapshot", map[string]string{entry: literal}, nil)
-	if got := workspace.Diagnostics(context.Background(), entry); len(got) != 1 || !strings.Contains(got[0].Message, "type error") {
+	if got := workspace.Diagnostics(context.Background(), entry); len(got) != 1 || got[0].Warning || !strings.Contains(got[0].Message, "type error") {
 		t.Fatalf("literal format string should be type checked: %+v", got)
 	}
 }

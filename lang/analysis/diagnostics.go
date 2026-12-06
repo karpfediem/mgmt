@@ -57,9 +57,9 @@ type Diagnostic struct {
 }
 
 // Diagnostics checks an entry and its imports in the snapshot without
-// executing the program. It reports the first compiler failure and, for
-// successfully typed programs, any additional static checks. A canceled
-// request or an entry outside the snapshot returns no diagnostics.
+// executing the program. It reports the first compiler failure or, for
+// successfully typed programs, advisory predictions from static checks. A
+// canceled request or an entry outside the snapshot returns no diagnostics.
 func (s *WorkspaceSnapshot) Diagnostics(ctx context.Context, entry string) []Diagnostic {
 	if ctx.Err() != nil {
 		return nil
@@ -70,20 +70,25 @@ func (s *WorkspaceSnapshot) Diagnostics(ctx context.Context, entry string) []Dia
 	}
 	fs := util.NewIOFs(workspace)
 	frontend, err := compile(ctx, entry, fs, workspace.sources, workspace.modulesPath(), workspace.imports, nil, time.Time{}, diagnosticsOnly)
-	var warnings []error
-	if err == nil {
-		warnings, err = ast.CheckStaticTypes(ctx, frontend.scoped)
-	}
-	if err == nil {
-		err = validateStaticGraph(ctx, frontend.scoped)
-	}
 	if ctx.Err() != nil {
 		return nil
 	}
-	var diagnostics []Diagnostic
 	if err != nil {
-		diagnostics = append(diagnostics, compilerDiagnostic(entry, fs, workspace.sources, err))
+		return []Diagnostic{compilerDiagnostic(entry, fs, workspace.sources, err)}
 	}
+
+	warnings, err := ast.CheckStaticTypes(ctx, frontend.scoped)
+	if err != nil {
+		return nil
+	}
+	graphWarning := validateStaticGraph(ctx, frontend.scoped)
+	if ctx.Err() != nil {
+		return nil
+	}
+	if graphWarning != nil {
+		warnings = append(warnings, graphWarning)
+	}
+	var diagnostics []Diagnostic
 	for _, warning := range warnings {
 		diagnostic := compilerDiagnostic(entry, fs, workspace.sources, warning)
 		diagnostic.Warning = true

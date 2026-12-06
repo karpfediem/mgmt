@@ -39,10 +39,11 @@ import (
 	"github.com/purpleidea/mgmt/lang/types"
 )
 
-// ValidateStaticGraph checks for a provable failure in a scoped, type-unified
-// program. Unlike Stmt.Graph, it does not construct functions or invoke their
-// graph-building hooks. It follows demanded expressions from statement inputs
-// and folds only a closed set of operations with shared, pure implementations.
+// ValidateStaticGraph checks for a provable runtime failure in a scoped,
+// type-unified program. Unlike Stmt.Graph, it does not construct functions or
+// invoke their graph-building hooks. It follows demanded expressions from
+// statement inputs and folds only a closed set of operations with shared,
+// pure implementations.
 func ValidateStaticGraph(ctx context.Context, stmt interfaces.Stmt) error {
 	return (&staticGraph{ctx: ctx}).stmt(stmt)
 }
