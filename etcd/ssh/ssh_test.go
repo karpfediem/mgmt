@@ -30,10 +30,12 @@
 package ssh
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/pem"
 	"net"
 	"os"
 	"path/filepath"
@@ -44,6 +46,86 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 )
+
+func TestExplicitSSHIdentityCertificate(t *testing.T) {
+	newKey := func() (ed25519.PrivateKey, ssh.Signer) {
+		t.Helper()
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := ssh.NewSignerFromKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key, signer
+	}
+	privateKey, signer := newKey()
+	_, authority := newKey()
+	block, err := ssh.MarshalPrivateKey(privateKey, "test identity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateData := pem.EncodeToMemory(block)
+	certificate := func(key ssh.PublicKey, certType uint32) []byte {
+		t.Helper()
+		cert := &ssh.Certificate{
+			Key:         key,
+			CertType:    certType,
+			ValidBefore: ssh.CertTimeInfinity,
+		}
+		if err := cert.SignCert(rand.Reader, authority); err != nil {
+			t.Fatal(err)
+		}
+		return ssh.MarshalAuthorizedKey(cert)
+	}
+	userCert := certificate(signer.PublicKey(), ssh.UserCert)
+	for _, tt := range []struct {
+		name     string
+		certData []byte
+		dangling bool
+		wantKey  []byte
+		wantErr  string
+	}{
+		{name: "valid", certData: userCert, wantKey: userCert},
+		{name: "missing", wantKey: ssh.MarshalAuthorizedKey(signer.PublicKey())},
+		{name: "mismatched", certData: certificate(authority.PublicKey(), ssh.UserCert), wantErr: "different public key"},
+		{name: "malformed", certData: []byte("not a certificate"), wantErr: "parsing SSH certificate"},
+		{name: "host certificate", certData: certificate(signer.PublicKey(), ssh.HostCert), wantErr: "not a user certificate"},
+		{name: "dangling symlink", dangling: true, wantErr: "SSH certificate file"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			world := &World{init: &engine.WorldInit{Logf: t.Logf}}
+			identityPath := filepath.Join(t.TempDir(), "identity")
+			if err := os.WriteFile(identityPath, privateData, 0600); err != nil {
+				t.Fatal(err)
+			}
+			certPath := identityPath + "-cert.pub"
+			if tt.certData != nil {
+				if err := os.WriteFile(certPath, tt.certData, 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else if tt.dangling {
+				if err := os.Symlink("missing", certPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := world.identitySigner(identityPath)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), certPath) {
+					t.Fatalf("wanted %q error identifying certificate %q, got %v", tt.wantErr, certPath, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(ssh.MarshalAuthorizedKey(got.PublicKey()), tt.wantKey) {
+				t.Fatalf("identity offered the wrong SSH public key type %s", got.PublicKey().Type())
+			}
+		})
+	}
+}
 
 func TestSelectedKnownHostsFile(t *testing.T) {
 	publicKey := func() ssh.PublicKey {

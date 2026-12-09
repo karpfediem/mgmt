@@ -463,6 +463,11 @@ These options also work with `--ssh-url`. TLS verifies the etcd server inside
 the SSH tunnel, using the hostname or IP address from `--seeds`. The SSH server
 resolves that address. Configure SSH host trust separately using `known_hosts`
 or `--ssh-hostkey`, and select the SSH private key with `--ssh-id`.
+If `<identity>-cert.pub` exists beside the explicit `--ssh-id <identity>`, mgmt
+uses it as an OpenSSH user certificate. It must match the private key. An
+unreadable or invalid certificate is an error; if the certificate file is
+absent, mgmt uses the private key alone.
+
 `--ssh-id` and `--etcd-key` select keys independently. To reuse a compatible
 private key, explicitly pass the same path to both options and supply its
 matching X.509 certificate with `--etcd-cert`.

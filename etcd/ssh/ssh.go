@@ -98,9 +98,10 @@ type World struct {
 	// does not match. An empty path uses the current user's known_hosts.
 	KnownHostsFile string
 
-	// SSHID is the private key path for SSH client auth to URL. If empty,
-	// Connect scans defaultSSHDir for id_* private keys. This will expand
-	// the ~/ and ~user/ style path expansions.
+	// SSHID is the private key path for SSH client auth to URL. Its
+	// -cert.pub sibling, if present, is used for certificate authentication.
+	// If empty, Connect scans defaultSSHDir for id_* private keys. This will
+	// expand the ~/ and ~user/ style path expansions.
 	SSHID string
 
 	// Seeds are the list of etcd endpoints to connect to.
@@ -193,6 +194,40 @@ func (obj *World) keySigner(p string) (ssh.Signer, error) {
 
 	// return the Signer for this private key
 	return signer, nil
+}
+
+// identitySigner loads an explicit identity and its optional user certificate.
+func (obj *World) identitySigner(p string) (ssh.Signer, error) {
+	signer, err := obj.keySigner(p)
+	if err != nil {
+		return nil, err
+	}
+
+	certPath := p + "-cert.pub"
+	// Check the directory entry so a dangling symlink is not treated as
+	// an absent certificate.
+	if _, err := os.Lstat(certPath); os.IsNotExist(err) {
+		return signer, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("SSH certificate file %q: %w", certPath, err)
+	}
+	data, err := os.ReadFile(certPath)
+	if err != nil {
+		return nil, fmt.Errorf("SSH certificate file %q: %w", certPath, err)
+	}
+	key, _, _, _, err := ssh.ParseAuthorizedKey(data)
+	if err != nil {
+		return nil, fmt.Errorf("parsing SSH certificate %q: %w", certPath, err)
+	}
+	cert, ok := key.(*ssh.Certificate)
+	if !ok || cert.CertType != ssh.UserCert {
+		return nil, fmt.Errorf("SSH certificate %q is not a user certificate", certPath)
+	}
+	certSigner, err := ssh.NewCertSigner(cert, signer)
+	if err != nil {
+		return nil, fmt.Errorf("SSH user certificate %q: %w", certPath, err)
+	}
+	return certSigner, nil
 }
 
 // isPossiblePrivateKeyFile determines if we've found a private key file.
@@ -442,7 +477,7 @@ func (obj *World) Connect(ctx context.Context, init *engine.WorldInit) error {
 			return fmt.Errorf("empty path specified")
 		}
 
-		signer, err := obj.keySigner(p)
+		signer, err := obj.identitySigner(p)
 		if err != nil {
 			return errwrap.Wrapf(err, "SSH authentication configuration")
 		}
